@@ -20,7 +20,7 @@ export type AdminEventVisibility = (typeof ADMIN_EVENT_VISIBILITIES)[number];
 export type AdminEventKind = (typeof ADMIN_EVENT_KINDS)[number];
 export type AdminEventRegistrationMode = (typeof ADMIN_EVENT_REGISTRATION_MODES)[number];
 export type AdminEventWebVisibility = "disabled" | "unlisted" | "listed";
-export type AdminEventWebVisibilityUpdate = Exclude<AdminEventWebVisibility, "listed">;
+export type AdminEventWebVisibilityUpdate = AdminEventWebVisibility;
 
 export const ADMIN_EVENT_SYSTEM_KEYS = [
   "candle_lighting_moscow",
