@@ -11,6 +11,10 @@ import {
 } from "./test/fixtures";
 
 describe("public event route", () => {
+  it("routes the root to the catalog", () => {
+    expect(parseRoute("/", "")).toEqual({ kind: "catalog" });
+    expect(parseRoute("/", "?occurrence=ignored")).toEqual({ kind: "catalog" });
+  });
   it("distinguishes canonical, alias-format, and legacy UUID routes", () => {
     expect(parseRoute("/events/shabbat-dlya-druzey", "")).toEqual({
       kind: "slug",

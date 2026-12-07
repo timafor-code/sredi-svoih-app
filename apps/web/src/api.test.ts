@@ -14,6 +14,7 @@ import {
   getWebParticipantSession,
   getMyRegistrations,
   getWebEventRegistrationForm,
+  getWebEventCatalog,
   getWebRegistrationIntentStatus,
   isSafePublicUrl,
   PublicApiError,
@@ -55,6 +56,43 @@ const SLUG_REFERENCE = { kind: "slug", value: "shabbat-dlya-druzey" } as const;
 function envelope<T>(data: T) {
   return { data, error: null, meta: {} };
 }
+
+describe("public catalog response", () => {
+  const item = {
+    event_id: EVENT_ID, title: "Общинная встреча", short_description: "Описание",
+    image_url: "https://example.com/image.jpg", location_name: "Москва", category: "community",
+    canonical_public_path: "/events/obshchinnaya-vstrecha", occurrence_id: OCCURRENCE_ONE_ID,
+    starts_at: "2026-12-20T18:00:00+03:00", ends_at: null, timezone: "Europe/Moscow",
+    registration_state: "open",
+  };
+  const catalogEnvelope = (data: unknown = [item], nextCursor: string | null = null) => ({
+    data, error: null, meta: { pagination: { limit: 12, next_cursor: nextCursor, has_more: nextCursor !== null } },
+  });
+  beforeEach(() => vi.stubGlobal("fetch", vi.fn()));
+
+  it("sends period and cursor without credentials or participant data", async () => {
+    vi.mocked(fetch).mockImplementationOnce(() => fetchResponse(catalogEnvelope([item], "next")));
+    await expect(getWebEventCatalog("upcoming")).resolves.toMatchObject({ nextCursor: "next", hasMore: true });
+    expect(fetch).toHaveBeenCalledWith("/api/web/catalog/events?period=upcoming&limit=12", expect.objectContaining({ credentials: "omit", method: "GET" }));
+    vi.mocked(fetch).mockImplementationOnce(() => fetchResponse(catalogEnvelope([])));
+    await getWebEventCatalog("past", "opaque/cursor");
+    expect(String(vi.mocked(fetch).mock.calls[1][0])).toContain("period=past&limit=12&cursor=opaque%2Fcursor");
+  });
+
+  it("rejects malformed responses and unsafe canonical paths", async () => {
+    for (const body of [catalogEnvelope([{ ...item, canonical_public_path: "//evil.test/events/a" }]),
+      catalogEnvelope([{ ...item, registration_state: "unknown" }]),
+      { ...catalogEnvelope(), meta: { pagination: { limit: 12, next_cursor: null, has_more: true } } }]) {
+      vi.mocked(fetch).mockImplementationOnce(() => fetchResponse(body));
+      await expect(getWebEventCatalog("upcoming")).rejects.toMatchObject({ code: "invalid_response" });
+    }
+  });
+
+  it("drops unsafe image URLs but keeps the event", async () => {
+    vi.mocked(fetch).mockImplementationOnce(() => fetchResponse(catalogEnvelope([{ ...item, image_url: "javascript:alert(1)" }])));
+    await expect(getWebEventCatalog("upcoming")).resolves.toMatchObject({ items: [{ image_url: null }] });
+  });
+});
 
 function scheduleDocument(): WebEventSchedule {
   return { version: 1, days: [{

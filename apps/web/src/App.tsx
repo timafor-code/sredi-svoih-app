@@ -49,6 +49,7 @@ import {
   parseRoute,
   replaceCanonicalEventPath,
 } from "./route";
+import EventCatalog from "./EventCatalog";
 import type {
   AccountNextStep,
   ExistingAccountIdentity,
@@ -2499,6 +2500,7 @@ function EventPage({
         </div>
       ) : null}
       <main id="main-content" className="event-layout">
+        <a className="catalog-back-link" href="/">← Все мероприятия</a>
         <div className="event-column" ref={eventColumnRef}>
           <article className="surface event-card">
             <EventImage imageUrl={data.event.image_url} title={data.event.title} />
@@ -2649,7 +2651,7 @@ export default function App(): ReactNode {
     () => parseRoute(window.location.pathname, window.location.search),
     [locationVersion],
   );
-  const routeKey = route.kind === "invalid" ? null : `${route.kind}:${route.value}`;
+  const routeKey = route.kind === "invalid" ? null : route.kind === "catalog" ? "catalog" : `${route.kind}:${route.value}`;
   const [page, setPage] = useState<PageState>({
     kind: "loading",
     routeKey,
@@ -2683,7 +2685,7 @@ export default function App(): ReactNode {
   }, []);
 
   useEffect(() => {
-    if (route.kind === "invalid") {
+    if (route.kind === "invalid" || route.kind === "catalog") {
       document.title = DEFAULT_TITLE;
       return;
     }
@@ -2767,6 +2769,7 @@ export default function App(): ReactNode {
   if (route.kind === "invalid") {
     return <StaticStatePage title="Страница не найдена" />;
   }
+  if (route.kind === "catalog") return <EventCatalog />;
   if (page.routeKey !== routeKey) return <LoadingPage />;
   if (page.kind === "loading") return <LoadingPage />;
   if (page.kind === "registration_unavailable") {

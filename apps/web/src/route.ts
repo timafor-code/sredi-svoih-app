@@ -24,6 +24,7 @@ export type EventRoute = {
 };
 
 export type InvalidRoute = { kind: "invalid" };
+export type CatalogRoute = { kind: "catalog" };
 
 function isPublicSlugSegment(value: string): boolean {
   return value.length >= 2
@@ -42,7 +43,8 @@ export function isCanonicalPublicPath(value: unknown): value is string {
   );
 }
 
-export function parseRoute(pathname: string, search: string): EventRoute | InvalidRoute {
+export function parseRoute(pathname: string, search: string): EventRoute | CatalogRoute | InvalidRoute {
+  if (pathname === "/") return { kind: "catalog" };
   const match = pathname.match(/^\/events\/([^/]+)$/);
   if (!match) return { kind: "invalid" };
 
