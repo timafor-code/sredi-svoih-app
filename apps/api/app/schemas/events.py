@@ -30,6 +30,7 @@ __all__ = [
     "EventParticipationOptionResponse",
     "EventCapacityUnitResponse",
     "WebEventRegistrationFormResponse",
+    "WebEventCatalogItemResponse",
 ]
 
 WebRegistrationState = Literal[
@@ -39,6 +40,29 @@ WebRegistrationState = Literal[
     "full",
     "unavailable",
 ]
+WebEventCatalogState = Literal[
+    "open", "not_yet_open", "closed", "full", "unavailable", "past"
+]
+
+
+class WebEventCatalogItemResponse(BaseModel):
+    event_id: UUID
+    title: str
+    short_description: str | None
+    image_url: str | None
+    location_name: str | None
+    category: str
+    canonical_public_path: str
+    occurrence_id: UUID | None
+    starts_at: datetime
+    ends_at: datetime | None
+    timezone: str | None
+    registration_state: WebEventCatalogState
+
+    @field_validator("starts_at", "ends_at")
+    @classmethod
+    def require_timezone_field(cls, value: datetime | None) -> datetime | None:
+        return _require_timezone(value)
 OccurrenceSelectionMode = Literal["none", "user_select", "nearest"]
 WebRegistrationMode = Literal["internal_free", "internal_paid"]
 EventScheduleSystemKey = Literal[

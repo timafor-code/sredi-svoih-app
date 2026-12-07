@@ -20,10 +20,11 @@ from app.schemas.events import (
     ListResponseMeta,
     PaginatedApiResponse,
     PaginationMeta,
+    WebEventCatalogItemResponse,
     WebEventRegistrationFormResponse,
 )
 from app.services import events as events_service
-from app.services.events import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
+from app.services.events import DEFAULT_CATALOG_PAGE_LIMIT, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
 
 router = APIRouter(tags=["events"])
 
@@ -37,6 +38,26 @@ def _require_timezone(value: datetime | None, field_name: str) -> None:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"{field_name} must be an ISO 8601 datetime with timezone",
         )
+
+
+@router.get("/web/catalog/events", response_model=PaginatedApiResponse[WebEventCatalogItemResponse])
+async def list_web_event_catalog(
+    session: DbSession,
+    period: Annotated[Literal["upcoming", "past"], Query()] = "upcoming",
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_CATALOG_PAGE_LIMIT,
+    cursor: Annotated[str | None, Query(max_length=512)] = None,
+) -> PaginatedApiResponse[WebEventCatalogItemResponse]:
+    items, next_cursor, has_more = await events_service.list_web_event_catalog(
+        session, period=period, limit=limit, cursor=cursor,
+    )
+    return PaginatedApiResponse[WebEventCatalogItemResponse](
+        data=items,
+        meta=ListResponseMeta(
+            pagination=PaginationMeta(
+                limit=limit, next_cursor=next_cursor, has_more=has_more,
+            ),
+        ),
+    )
 
 
 @router.get("/events", response_model=PaginatedApiResponse[EventResponse])
