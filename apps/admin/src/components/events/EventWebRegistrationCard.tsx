@@ -65,6 +65,11 @@ export function EventWebRegistrationCard({
       void editor.changeVisibility("disabled");
     }
   };
+  const list = () => {
+    if (window.confirm("Показать мероприятие в каталоге? Оно станет видно на главной странице публичного каталога.")) {
+      void editor.changeVisibility("listed");
+    }
+  };
 
   return <GlassCard aria-busy={editor.visibilitySaving || editor.slugSaving} className="event-web-registration-card" elevated>
     <div className="event-web-registration-card__head">
@@ -77,20 +82,22 @@ export function EventWebRegistrationCard({
       </Badge>
     </div>
 
-    {isListed ? <div className="event-web-registration-card__listed">
-      <strong>В каталоге</strong>
-      <p>Публикация в каталоге не управляется текущим интерфейсом и остаётся доступной только для чтения.</p>
-    </div> : <div className="event-web-registration-card__availability">
-      {isDisabled ? <><strong>Страница отключена</strong><p>Ссылка сохранена, но пока недоступна участникам.</p></>
-        : <><strong>Только по ссылке</strong><p>Веб-регистрация включена по прямой ссылке и не публикует событие в каталоге.</p></>}
+    <div className={isListed ? "event-web-registration-card__listed" : "event-web-registration-card__availability"}>
+      {isListed ? <><strong>В каталоге</strong><p>Мероприятие отображается в общем каталоге</p></>
+        : isDisabled ? <><strong>Страница отключена</strong><p>Ссылка сохранена, но пока недоступна участникам.</p></>
+          : <><strong>Только по ссылке</strong><p>Веб-регистрация включена по прямой ссылке и не публикует событие в каталоге.</p></>}
       <div className="event-web-registration-card__actions">
         {isDisabled ? <Button disabled={editor.visibilitySaving} onClick={() => void editor.changeVisibility("unlisted")} variant="success">
           {editor.visibilitySaving ? "Сохраняем…" : "Включить веб-регистрацию"}
-        </Button> : <Button disabled={editor.visibilitySaving} onClick={disable} variant="secondary">Отключить веб-регистрацию</Button>}
+        </Button> : <>
+          {isListed ? <Button disabled={editor.visibilitySaving} onClick={() => void editor.changeVisibility("unlisted")} variant="secondary">Убрать из каталога</Button>
+            : <Button disabled={editor.visibilitySaving} onClick={list} variant="success">Показать в каталоге</Button>}
+          <Button disabled={editor.visibilitySaving} onClick={disable} variant="secondary">Отключить веб-регистрацию</Button>
+        </>}
       </div>
       <SaveStatusView saving={editor.visibilitySaving} error={editor.visibilitySaveError}
         savedAt={editor.visibilitySavedAt} recovery="Повторите сохранение режима." />
-    </div>}
+    </div>
 
     <div className="event-web-registration-card__slug-editor">
       <div className="event-web-registration-card__slug-heading">

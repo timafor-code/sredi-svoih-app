@@ -28,7 +28,7 @@ AdminEventRegistrationMode = Literal[
 ]
 AdminEventOccurrenceStatus = Literal["active", "hidden", "cancelled", "archived"]
 AdminEventWebVisibility = Literal["disabled", "unlisted", "listed"]
-AdminEventWebVisibilityUpdate = Literal["disabled", "unlisted"]
+AdminEventWebVisibilityUpdate = AdminEventWebVisibility
 AdminEventOccurrenceRegistrationState = Literal[
     "open",
     "not_yet_open",

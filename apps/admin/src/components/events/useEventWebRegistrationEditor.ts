@@ -241,7 +241,7 @@ export function useEventWebRegistrationEditor(eventId: string, eventTitle: strin
   }, [canSaveSlug, cancelSlugWork, checkedSlug, currentSlugKey, eventId, registration]);
 
   const changeVisibility = useCallback(async (webVisibility: AdminEventWebVisibilityUpdate): Promise<boolean> => {
-    if (!registration || registration.webVisibility === "listed" || visibilitySaving) return false;
+    if (!registration || visibilitySaving) return false;
     setVisibilitySaving(true);
     setVisibilitySaveError(null);
     setVisibilitySavedAt(null);

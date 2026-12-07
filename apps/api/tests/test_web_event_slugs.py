@@ -749,6 +749,15 @@ class EventPublicSlugIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(canonical, self.current_slug)
 
+    async def test_catalog_listing_rejects_out_of_scope_event(self) -> None:
+        response = await self._request(
+            "PATCH",
+            f"/admin/events/{self.foreign_event_id}/web-registration",
+            token=self.actor_token,
+            json={"web_visibility": "listed"},
+        )
+        self.assertEqual(response.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

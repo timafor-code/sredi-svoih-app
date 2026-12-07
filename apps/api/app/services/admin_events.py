@@ -53,6 +53,7 @@ from app.services.event_public_slugs import (
     change_canonical_public_slug,
     check_public_slug_availability,
     get_canonical_public_slug,
+    validate_public_path_slug,
 )
 from app.services.event_kind_consistency import get_consistent_event_kind
 from app.services.events import (
@@ -738,11 +739,28 @@ async def update_admin_event_web_registration(
             new_visibility = payload.web_visibility
             if (
                 new_visibility == "unlisted"
-                and event.registration_mode not in ("internal_free", "internal_paid")
+                and old_visibility == "disabled"
+                and event.registration_mode not in WEB_REGISTRATION_MODES
             ):
                 raise _validation_error(
                     "Web registration requires registration_mode=internal_free or internal_paid",
                 )
+            if new_visibility == "listed" and old_visibility != new_visibility:
+                if old_visibility != "unlisted":
+                    raise _validation_error("Enable web registration before listing the event")
+                if event.status != "published" or event.visibility != "public":
+                    raise _validation_error("Catalog publication requires a published public event")
+                if event.registration_mode not in WEB_REGISTRATION_MODES:
+                    raise _validation_error(
+                        "Catalog publication requires registration_mode=internal_free or internal_paid",
+                    )
+                canonical_slug = await get_canonical_public_slug(session, event.id)
+                if canonical_slug is None:
+                    raise _validation_error("Catalog publication requires a valid canonical public slug")
+                try:
+                    validate_public_path_slug(canonical_slug.slug)
+                except InvalidPublicSlugError as error:
+                    raise _validation_error("Catalog publication requires a valid canonical public slug") from error
 
             if old_visibility != new_visibility:
                 now = _now()

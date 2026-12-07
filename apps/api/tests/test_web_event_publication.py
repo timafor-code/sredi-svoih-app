@@ -577,7 +577,6 @@ class WebEventPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.status, "published")
 
         for payload in (
-            {"web_visibility": "listed"},
             {"web_visibility": "disabled", "title": "No"},
             {
                 "web_visibility": "disabled",
@@ -614,7 +613,7 @@ class WebEventPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(paid.json()["data"]["web_visibility"], "unlisted")
 
         for mode in ("none", "external_link"):
-            await self._set_event(registration_mode=mode)
+            await self._set_event(registration_mode=mode, web_visibility="disabled")
             response = await self._request(
                 "PATCH",
                 path,
@@ -625,10 +624,140 @@ class WebEventPublicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("internal_free or internal_paid", response.text)
         self.assertNotIn("web_visibility", AdminEventCreateRequest.model_fields)
         self.assertNotIn("web_visibility", AdminEventUpdateRequest.model_fields)
-        with self.assertRaises(ValidationError):
-            AdminEventWebRegistrationUpdateRequest.model_validate(
-                {"web_visibility": "listed"},
+        self.assertEqual(
+            AdminEventWebRegistrationUpdateRequest(web_visibility="listed").web_visibility,
+            "listed",
+        )
+
+    async def test_catalog_visibility_transitions_preserve_slug_and_audit(self) -> None:
+        path = f"/admin/events/{self.event_id}/web-registration"
+        catalog_path = "/web/catalog/events"
+        registration_path = f"/web/events/publication-{self.marker}/registration-form"
+
+        async def catalog_contains_event() -> bool:
+            response = await self._request("GET", catalog_path)
+            self.assertEqual(response.status_code, 200)
+            return any(item["event_id"] == str(self.event_id) for item in response.json()["data"])
+
+        async def change(visibility: str) -> dict:
+            response = await self._request(
+                "PATCH", path, token=self.actor_token, json={"web_visibility": visibility},
             )
+            self.assertEqual(response.status_code, 200, response.text)
+            data = response.json()["data"]
+            self.assertEqual(data["web_visibility"], visibility)
+            self.assertEqual(data["public_slug"], f"publication-{self.marker}")
+            return data
+
+        self.assertFalse(await catalog_contains_event())
+        self.assertEqual((await self._request("GET", registration_path)).status_code, 404)
+        direct_list = await self._request(
+            "PATCH", path, token=self.actor_token, json={"web_visibility": "listed"},
+        )
+        self.assertEqual(direct_list.status_code, 422)
+
+        await change("unlisted")
+        self.assertFalse(await catalog_contains_event())
+        self.assertEqual((await self._request("GET", registration_path)).status_code, 200)
+        await change("listed")
+        await change("listed")
+        self.assertTrue(await catalog_contains_event())
+        await change("unlisted")
+        self.assertFalse(await catalog_contains_event())
+        self.assertEqual((await self._request("GET", registration_path)).status_code, 200)
+        await change("listed")
+        await change("disabled")
+        self.assertFalse(await catalog_contains_event())
+        self.assertEqual((await self._request("GET", registration_path)).status_code, 404)
+        await change("disabled")
+
+        async with AsyncSessionLocal() as session:
+            entries = list(await session.scalars(
+                select(AdminEventAuditEntry).where(
+                    AdminEventAuditEntry.event_id == self.event_id,
+                    AdminEventAuditEntry.action == "event_web_visibility_changed",
+                ).order_by(AdminEventAuditEntry.created_at),
+            ))
+            slugs = list(await session.scalars(select(EventPublicSlug).where(
+                EventPublicSlug.event_id == self.event_id,
+            )))
+        self.assertEqual(
+            [(entry.old_state, entry.new_state) for entry in entries],
+            [("disabled", "unlisted"), ("unlisted", "listed"),
+             ("listed", "unlisted"), ("unlisted", "listed"),
+             ("listed", "disabled")],
+        )
+        self.assertTrue(all(entry.actor_user_id == self.actor_id for entry in entries))
+        self.assertEqual([(slug.slug, slug.is_canonical) for slug in slugs],
+                         [(f"publication-{self.marker}", True)])
+
+    async def test_catalog_listing_requires_eligible_event_and_canonical_slug(self) -> None:
+        path = f"/admin/events/{self.event_id}/web-registration"
+        await self._set_event(web_visibility="unlisted")
+        for state in (
+            {"status": "draft"},
+            {"visibility": "hidden"},
+            {"visibility": "members_only"},
+            {"registration_mode": "none"},
+            {"registration_mode": "external_link"},
+        ):
+            await self._set_event(**({"status": "published", "visibility": "public",
+                                      "registration_mode": "internal_free"} | state))
+            response = await self._request(
+                "PATCH", path, token=self.actor_token, json={"web_visibility": "listed"},
+            )
+            self.assertEqual(response.status_code, 422, response.text)
+            async with AsyncSessionLocal() as session:
+                event = await session.get(Event, self.event_id)
+            assert event is not None
+            self.assertEqual(event.web_visibility, "unlisted")
+
+        await self._set_event(status="published", visibility="public",
+                              registration_mode="internal_free")
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(EventPublicSlug).where(
+                    EventPublicSlug.event_id == self.event_id,
+                ))
+        missing_slug = await self._request(
+            "PATCH", path, token=self.actor_token, json={"web_visibility": "listed"},
+        )
+        self.assertEqual(missing_slug.status_code, 422)
+
+    async def test_catalog_unlisting_and_disabling_allow_ineligible_event(self) -> None:
+        path = f"/admin/events/{self.event_id}/web-registration"
+        for visibility in ("unlisted", "disabled"):
+            await self._set_event(web_visibility="listed", status="draft",
+                                  registration_mode="none", visibility="hidden")
+            response = await self._request(
+                "PATCH", path, token=self.actor_token, json={"web_visibility": visibility},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["data"]["web_visibility"], visibility)
+
+    async def test_event_manager_can_list_but_member_cannot(self) -> None:
+        path = f"/admin/events/{self.event_id}/web-registration"
+        await self._set_event(web_visibility="unlisted")
+        rejected = await self._request(
+            "PATCH", path, token=self.non_admin_token, json={"web_visibility": "listed"},
+        )
+        self.assertEqual(rejected.status_code, 403)
+        self.assertEqual((await self._request(
+            "PATCH", path, json={"web_visibility": "listed"},
+        )).status_code, 401)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(CommunityMembership(
+                    community_id=self.community_id,
+                    user_id=self.non_admin_id,
+                    role="event_manager",
+                    status="active",
+                ))
+        allowed = await self._request(
+            "PATCH", path, token=self.non_admin_token, json={"web_visibility": "listed"},
+        )
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+        self.assertEqual(allowed.json()["data"]["web_visibility"], "listed")
 
     async def test_audit_failure_rolls_back_event_and_event_failure_rolls_back_audit(
         self,
