@@ -31,6 +31,7 @@ from app.schemas.event_questionnaires import (
     WebEventQuestionnaireFieldResponse,
 )
 from app.schemas.events import (
+    WebEventCatalogItemResponse,
     WebEventRegistrationFormResponse,
     WebRegistrationEventResponse,
     WebRegistrationLegalDocumentResponse,
@@ -59,6 +60,7 @@ CAPACITY_REGISTRATION_STATUSES = ("confirmed", "pending", "waitlisted")
 
 DEFAULT_PAGE_LIMIT = 50
 MAX_PAGE_LIMIT = 100
+DEFAULT_CATALOG_PAGE_LIMIT = 12
 
 
 class EventNotFoundError(HTTPException):
@@ -72,6 +74,173 @@ class InvalidCursorError(HTTPException):
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=detail,
         )
+
+
+def _encode_catalog_cursor(period: str, starts_at: datetime, event_id: UUID) -> str:
+    raw = f"v1|{period}|{starts_at.isoformat()}|{event_id}"
+    return base64.urlsafe_b64encode(raw.encode("ascii")).decode("ascii")
+
+
+def _decode_catalog_cursor(cursor: str, period: str) -> tuple[datetime, UUID]:
+    try:
+        raw = base64.b64decode(cursor, altchars=b"-_", validate=True).decode("ascii")
+        version, cursor_period, starts_at_text, event_id_text = raw.split("|")
+        starts_at = datetime.fromisoformat(starts_at_text)
+        event_id = UUID(event_id_text)
+        if (
+            version != "v1"
+            or cursor_period != period
+            or starts_at.tzinfo is None
+            or _encode_catalog_cursor(period, starts_at, event_id) != cursor
+        ):
+            raise ValueError("Invalid catalog cursor")
+    except (ValueError, UnicodeError, binascii.Error) as exc:
+        raise InvalidCursorError() from exc
+    return starts_at, event_id
+
+
+async def list_web_event_catalog(
+    session: AsyncSession,
+    *,
+    period: Literal["upcoming", "past"],
+    limit: int,
+    cursor: str | None,
+) -> tuple[list[WebEventCatalogItemResponse], str | None, bool]:
+    now = datetime.now(UTC)
+    boundary = func.coalesce(EventOccurrence.ends_at, EventOccurrence.starts_at)
+    occurrence_filter = (
+        boundary > now if period == "upcoming" else boundary <= now
+    )
+    occurrence_order = (
+        EventOccurrence.starts_at.asc()
+        if period == "upcoming"
+        else EventOccurrence.starts_at.desc()
+    )
+    representative_id = (
+        select(EventOccurrence.id)
+        .where(
+            EventOccurrence.event_id == Event.id,
+            EventOccurrence.status == OCCURRENCE_VISIBLE_STATUS,
+            occurrence_filter,
+        )
+        .order_by(occurrence_order, EventOccurrence.id)
+        .limit(1)
+        .correlate(Event)
+        .scalar_subquery()
+    )
+    has_occurrences = (
+        select(EventOccurrence.id)
+        .where(EventOccurrence.event_id == Event.id)
+        .correlate(Event)
+        .exists()
+    )
+    parent_boundary = func.coalesce(Event.ends_at, Event.starts_at)
+    parent_filter = parent_boundary > now if period == "upcoming" else parent_boundary <= now
+    effective_start = func.coalesce(EventOccurrence.starts_at, Event.starts_at)
+    query = (
+        select(Event, EventPublicSlug.slug, EventOccurrence)
+        .join(
+            EventPublicSlug,
+            and_(
+                EventPublicSlug.event_id == Event.id,
+                EventPublicSlug.is_canonical.is_(True),
+            ),
+        )
+        .outerjoin(EventOccurrence, EventOccurrence.id == representative_id)
+        .where(
+            Event.status == PUBLISHED_STATUS,
+            Event.visibility == PUBLIC_VISIBILITY,
+            Event.web_visibility == "listed",
+            Event.registration_mode.in_(WEB_REGISTRATION_MODES),
+            or_(EventOccurrence.id.is_not(None), and_(~has_occurrences, parent_filter)),
+        )
+    )
+    if cursor is not None:
+        cursor_start, cursor_id = _decode_catalog_cursor(cursor, period)
+        key = tuple_(effective_start, Event.id)
+        query = query.where(
+            key > (cursor_start, cursor_id)
+            if period == "upcoming"
+            else key < (cursor_start, cursor_id)
+        )
+    query = query.order_by(
+        effective_start.asc() if period == "upcoming" else effective_start.desc(),
+        Event.id.asc() if period == "upcoming" else Event.id.desc(),
+    ).limit(limit + 1)
+    rows = list((await session.execute(query)).all())
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+
+    capacity_keys = []
+    for event, _, occurrence in rows:
+        if period == "past":
+            continue
+        if occurrence is not None:
+            if occurrence.registration_opens_at and now < occurrence.registration_opens_at:
+                continue
+            if occurrence.registration_closes_at and now >= occurrence.registration_closes_at:
+                continue
+        capacity = occurrence.capacity if occurrence and occurrence.capacity is not None else event.capacity
+        if capacity is not None:
+            capacity_keys.append((event.id, occurrence.id if occurrence else None))
+    taken_by_key: dict[tuple[UUID, UUID | None], int] = {}
+    if capacity_keys:
+        conditions = [
+            and_(
+                EventRegistration.event_id == event_id,
+                EventRegistration.occurrence_id == occurrence_id
+                if occurrence_id is not None
+                else EventRegistration.occurrence_id.is_(None),
+            )
+            for event_id, occurrence_id in capacity_keys
+        ]
+        counts = await session.execute(
+            select(
+                EventRegistration.event_id,
+                EventRegistration.occurrence_id,
+                func.coalesce(func.sum(EventRegistration.seats_count), 0),
+            )
+            .where(
+                or_(*conditions),
+                EventRegistration.status.in_(CAPACITY_REGISTRATION_STATUSES),
+            )
+            .group_by(EventRegistration.event_id, EventRegistration.occurrence_id),
+        )
+        taken_by_key = {(event_id, occurrence_id): int(taken) for event_id, occurrence_id, taken in counts}
+
+    items = []
+    for event, slug, occurrence in rows:
+        if period == "past":
+            registration_state = "past"
+        elif occurrence is not None and occurrence.registration_opens_at and now < occurrence.registration_opens_at:
+            registration_state = "not_yet_open"
+        elif occurrence is not None and occurrence.registration_closes_at and now >= occurrence.registration_closes_at:
+            registration_state = "closed"
+        else:
+            capacity = occurrence.capacity if occurrence and occurrence.capacity is not None else event.capacity
+            key = (event.id, occurrence.id if occurrence else None)
+            registration_state = "full" if capacity is not None and taken_by_key.get(key, 0) >= capacity else "open"
+        items.append(
+            WebEventCatalogItemResponse(
+                event_id=event.id,
+                title=event.title,
+                short_description=event.short_description,
+                image_url=event.image_url,
+                location_name=event.location_name,
+                category=event.category,
+                canonical_public_path=f"/events/{slug}",
+                occurrence_id=occurrence.id if occurrence else None,
+                starts_at=occurrence.starts_at if occurrence else event.starts_at,
+                ends_at=occurrence.ends_at if occurrence else event.ends_at,
+                timezone=occurrence.timezone if occurrence else event.timezone,
+                registration_state=registration_state,
+            ),
+        )
+    next_cursor = (
+        _encode_catalog_cursor(period, items[-1].starts_at, items[-1].event_id)
+        if has_more and items else None
+    )
+    return items, next_cursor, has_more
 
 
 class WebRegistrationUnavailableError(HTTPException):
