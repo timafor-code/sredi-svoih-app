@@ -14,6 +14,10 @@ import type {
   PrivacyErasureLifecycle,
   PrivacySession,
   WebEventRegistrationFormResponse,
+  WebEventCatalogItem,
+  WebEventCatalogPage,
+  WebEventCatalogPeriod,
+  WebEventCatalogState,
   WebEventSchedule,
   WebEventSystemKey,
   WebRegistrationConfirmResult,
@@ -46,6 +50,7 @@ const REGISTRATION_STATES = new Set<WebRegistrationState>([
   "full",
   "unavailable",
 ]);
+const CATALOG_STATES = new Set<WebEventCatalogState>([...REGISTRATION_STATES, "past"]);
 
 const OCCURRENCE_SELECTION_MODES = new Set<OccurrenceSelectionMode>([
   "none",
@@ -625,6 +630,56 @@ export function isWebEventRegistrationFormResponse(
 
 function normalizedBaseUrl(): string {
   return (import.meta.env.VITE_WEB_API_BASE_URL || "/api").replace(/\/+$/, "");
+}
+
+function isCatalogItem(value: unknown): value is WebEventCatalogItem {
+  return isRecord(value)
+    && isUuid(value.event_id)
+    && typeof value.title === "string"
+    && isNullableString(value.short_description)
+    && isNullableString(value.image_url)
+    && isNullableString(value.location_name)
+    && typeof value.category === "string"
+    && isCanonicalPublicPath(value.canonical_public_path)
+    && (value.occurrence_id === null || isUuid(value.occurrence_id))
+    && isDateTime(value.starts_at)
+    && isNullableDateTime(value.ends_at)
+    && isNullableString(value.timezone)
+    && typeof value.registration_state === "string"
+    && CATALOG_STATES.has(value.registration_state as WebEventCatalogState);
+}
+
+export async function getWebEventCatalog(
+  period: WebEventCatalogPeriod,
+  cursor?: string,
+  signal?: AbortSignal,
+): Promise<WebEventCatalogPage> {
+  const params = new URLSearchParams({ period, limit: "12" });
+  if (cursor !== undefined) params.set("cursor", cursor);
+  const response = await fetch(`${normalizedBaseUrl()}/web/catalog/events?${params}`, {
+    method: "GET", headers: { Accept: "application/json" }, credentials: "omit", signal,
+  });
+  const body = await readJson(response);
+  if (!response.ok) {
+    if (!isErrorEnvelope(body)) throw new PublicApiError("invalid_response", response.status);
+    throw new PublicApiError(body.error.code, response.status, retryAfterSeconds(response));
+  }
+  if (!isRecord(body) || body.error !== null || !Array.isArray(body.data)
+    || !body.data.every(isCatalogItem) || !isRecord(body.meta)
+    || !isRecord(body.meta.pagination)) throw new PublicApiError("invalid_response", response.status);
+  const pagination = body.meta.pagination;
+  if (pagination.limit !== 12 || typeof pagination.has_more !== "boolean"
+    || !(pagination.next_cursor === null || (typeof pagination.next_cursor === "string" && pagination.next_cursor.length > 0))
+    || pagination.has_more !== (pagination.next_cursor !== null)) {
+    throw new PublicApiError("invalid_response", response.status);
+  }
+  return {
+    items: body.data.map((item: WebEventCatalogItem) => ({
+      ...item, image_url: item.image_url && isSafePublicUrl(item.image_url) ? item.image_url : null,
+    })),
+    nextCursor: pagination.next_cursor as string | null,
+    hasMore: pagination.has_more as boolean,
+  };
 }
 
 export async function getWebEventRegistrationForm(

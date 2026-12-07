@@ -5,6 +5,28 @@ export type WebRegistrationState =
   | "full"
   | "unavailable";
 
+export type WebEventCatalogPeriod = "upcoming" | "past";
+export type WebEventCatalogState = WebRegistrationState | "past";
+export type WebEventCatalogItem = {
+  event_id: string;
+  title: string;
+  short_description: string | null;
+  image_url: string | null;
+  location_name: string | null;
+  category: string;
+  canonical_public_path: string;
+  occurrence_id: string | null;
+  starts_at: string;
+  ends_at: string | null;
+  timezone: string | null;
+  registration_state: WebEventCatalogState;
+};
+export type WebEventCatalogPage = {
+  items: WebEventCatalogItem[];
+  nextCursor: string | null;
+  hasMore: boolean;
+};
+
 export type OccurrenceSelectionMode = "none" | "user_select" | "nearest";
 
 export type WebRegistrationMode = "internal_free" | "internal_paid";
