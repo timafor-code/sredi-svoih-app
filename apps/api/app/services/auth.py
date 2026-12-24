@@ -280,12 +280,27 @@ def _confirm_response() -> AuthCodeConfirmResponse:
 async def _find_user_by_normalized_email(
     session: AsyncSession,
     email: str,
+    *,
+    for_update: bool = False,
 ) -> AppUser | None:
-    return await session.scalar(
-        select(AppUser).where(
-            AppUser.email.is_not(None),
-            func.lower(AppUser.email) == email,
-        ),
+    statement = select(AppUser).where(
+        AppUser.email.is_not(None),
+        func.lower(AppUser.email) == email,
+    )
+    if for_update:
+        statement = statement.with_for_update().execution_options(
+            populate_existing=True,
+        )
+    return await session.scalar(statement)
+
+
+async def _lock_user(session: AsyncSession, user_id: UUID) -> AppUser | None:
+    """Lock the account row and reload it over any stale identity-map state."""
+    return await session.get(
+        AppUser,
+        user_id,
+        populate_existing=True,
+        with_for_update=True,
     )
 
 
@@ -310,6 +325,20 @@ async def _invalidate_user_auth_codes(
     )
 
 
+async def _revoke_user_auth_sessions(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    now: datetime,
+) -> None:
+    await session.execute(
+        update(AuthSession)
+        .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
+        .values(revoked_at=now, updated_at=now)
+        .execution_options(synchronize_session=False),
+    )
+
+
 async def _stage_auth_code_for_user(
     session: AsyncSession,
     model: AuthCodeModel,
@@ -317,7 +346,7 @@ async def _stage_auth_code_for_user(
     user: AppUser,
 ) -> str:
     """Lock the user, replace prior codes, and add a new code without committing."""
-    locked_user = await session.get(AppUser, user.id, with_for_update=True)
+    locked_user = await _lock_user(session, user.id)
     if locked_user is None:
         raise AuthConflictError("User no longer exists")
 
@@ -357,9 +386,8 @@ async def _usable_email_auth_code(
     email: str,
     code: str,
 ) -> AuthEmailVerificationCode | AuthSetPasswordCode | PasswordResetCode:
-    now = _now()
     purpose_label = _purpose_label_for_model(model)
-    user = await _find_user_by_normalized_email(session, email)
+    user = await _find_user_by_normalized_email(session, email, for_update=True)
     if user is None:
         raise _invalid_or_expired_code_error(purpose_label)
     code_row = await session.scalar(
@@ -372,6 +400,8 @@ async def _usable_email_auth_code(
         .order_by(model.created_at.desc())
         .with_for_update(),
     )
+    # Evaluate expiry only after the account and code locks are held.
+    now = _now()
     if (
         code_row is None
         or code_row.expires_at <= now
@@ -405,16 +435,29 @@ async def _usable_direct_set_password_handoff(
     except ValueError as exc:
         raise _invalid_or_expired_code_error("set-password") from exc
 
-    code_row = await session.scalar(
-        select(AuthSetPasswordCode)
-        .where(
-            AuthSetPasswordCode.code_hash == code_hash,
-            AuthSetPasswordCode.consumed_at.is_(None),
-            AuthSetPasswordCode.expires_at > _now(),
-        )
-        .with_for_update(),
+    usable_code = (
+        AuthSetPasswordCode.code_hash == code_hash,
+        AuthSetPasswordCode.consumed_at.is_(None),
     )
-    if code_row is None or not verify_token_hash(code, code_row.code_hash):
+    user_id = await session.scalar(
+        select(AuthSetPasswordCode.user_id).where(
+            *usable_code,
+            AuthSetPasswordCode.expires_at > _now(),
+        ),
+    )
+    if user_id is None or await _lock_user(session, user_id) is None:
+        raise _invalid_or_expired_code_error("set-password")
+
+    code_row = await session.scalar(
+        select(AuthSetPasswordCode).where(*usable_code).with_for_update(),
+    )
+    # Evaluate expiry only after the account and code locks are held.
+    now = _now()
+    if (
+        code_row is None
+        or code_row.expires_at <= now
+        or not verify_token_hash(code, code_row.code_hash)
+    ):
         raise _invalid_or_expired_code_error("set-password")
     return code_row
 
@@ -835,7 +878,7 @@ async def confirm_password_reset(
         email=email,
         code=code,
     )
-    user = await session.get(AppUser, code_row.user_id, with_for_update=True)
+    user = await _lock_user(session, code_row.user_id)
     if (
         user is None
         or user.status != authorization_service.ACTIVE_STATUS
@@ -845,10 +888,18 @@ async def confirm_password_reset(
 
     now = _now()
     user.password_hash = hash_password(new_password)
+    user.auth_token_version += 1
     user.updated_at = now
+    await _revoke_user_auth_sessions(session, user_id=user.id, now=now)
     await _invalidate_user_auth_codes(
         session,
         PasswordResetCode,
+        user_id=user.id,
+        now=now,
+    )
+    await _invalidate_user_auth_codes(
+        session,
+        AuthSetPasswordCode,
         user_id=user.id,
         now=now,
     )
@@ -904,7 +955,7 @@ async def confirm_email_verification(
         email=email,
         code=code,
     )
-    user = await session.get(AppUser, code_row.user_id, with_for_update=True)
+    user = await _lock_user(session, code_row.user_id)
     if user is None or user.status != authorization_service.ACTIVE_STATUS:
         raise _invalid_or_expired_code_error("email verification")
 
@@ -989,7 +1040,7 @@ async def confirm_set_password(
             email=email,
             code=code,
         )
-    user = await session.get(AppUser, code_row.user_id, with_for_update=True)
+    user = await _lock_user(session, code_row.user_id)
     if user is None or user.status != authorization_service.ACTIVE_STATUS:
         raise _invalid_or_expired_code_error("set-password")
     if user.password_hash is not None:
@@ -1246,7 +1297,11 @@ async def login_password_user(
     user_agent: str | None = None,
 ) -> AuthTokenResponse:
     normalized_email = normalize_email(email)
-    user = await _find_user_by_normalized_email(session, normalized_email)
+    user = await _find_user_by_normalized_email(
+        session,
+        normalized_email,
+        for_update=True,
+    )
     if (
         user is None
         or user.status != authorization_service.ACTIVE_STATUS
@@ -1272,10 +1327,12 @@ async def login_password_user(
     user.last_login_at = now
     user.updated_at = now
 
+    # Issue the access token while the account lock is still held, so a
+    # concurrent password reset can only invalidate it, never inherit it.
+    response = _token_response(user, refresh_token)
     await session.commit()
-    await session.refresh(user)
 
-    return _token_response(user, refresh_token)
+    return response
 
 
 async def refresh_session(
@@ -1286,24 +1343,39 @@ async def refresh_session(
     user_agent: str | None = None,
 ) -> AuthTokenResponse:
     refresh_token_hash = _refresh_token_hash_or_auth_error(refresh_token)
-    now = _now()
+    # Reject revoked or expired sessions before taking the account lock.
+    session_user_id = await session.scalar(
+        select(AuthSession.user_id).where(
+            AuthSession.refresh_token_hash == refresh_token_hash,
+            AuthSession.revoked_at.is_(None),
+            AuthSession.expires_at > _now(),
+        ),
+    )
+    if session_user_id is None:
+        raise _authentication_error("Invalid refresh token")
+
+    # Lock the account before the session row, matching the password reset
+    # order, and revalidate the session against the locked account state.
+    user = await _lock_user(session, session_user_id)
+    if user is None or user.status != authorization_service.ACTIVE_STATUS:
+        raise _authentication_error("Invalid refresh token")
+
     auth_session = await session.scalar(
         select(AuthSession)
         .where(
             AuthSession.refresh_token_hash == refresh_token_hash,
+            AuthSession.user_id == user.id,
             AuthSession.revoked_at.is_(None),
-            AuthSession.expires_at > now,
         )
         .with_for_update(),
     )
-    if auth_session is None or not verify_token_hash(
-        refresh_token,
-        auth_session.refresh_token_hash,
+    # Evaluate expiry only after the account and session locks are held.
+    now = _now()
+    if (
+        auth_session is None
+        or auth_session.expires_at <= now
+        or not verify_token_hash(refresh_token, auth_session.refresh_token_hash)
     ):
-        raise _authentication_error("Invalid refresh token")
-
-    user = await session.get(AppUser, auth_session.user_id)
-    if user is None or user.status != authorization_service.ACTIVE_STATUS:
         raise _authentication_error("Invalid refresh token")
 
     if _requires_email_verification(user):
@@ -1323,10 +1395,12 @@ async def refresh_session(
         ),
     )
 
+    # Issue the access token while the account lock is still held, so a
+    # concurrent password reset can only invalidate it, never inherit it.
+    response = _token_response(user, new_refresh_token)
     await session.commit()
-    await session.refresh(user)
 
-    return _token_response(user, new_refresh_token)
+    return response
 
 
 async def logout_session(
@@ -1375,12 +1449,7 @@ async def change_password(
         session,
         current_user.id,
     )
-    user = await session.get(
-        AppUser,
-        current_user.id,
-        populate_existing=True,
-        with_for_update=True,
-    )
+    user = await _lock_user(session, current_user.id)
     if user is None or user.status != authorization_service.ACTIVE_STATUS:
         raise _authentication_error()
 
@@ -1394,12 +1463,7 @@ async def change_password(
     user.password_hash = hash_password(new_password)
     user.auth_token_version += 1
     user.updated_at = now
-    await session.execute(
-        update(AuthSession)
-        .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
-        .values(revoked_at=now, updated_at=now)
-        .execution_options(synchronize_session=False),
-    )
+    await _revoke_user_auth_sessions(session, user_id=user.id, now=now)
     await _invalidate_user_auth_codes(
         session,
         PasswordResetCode,
