@@ -386,7 +386,6 @@ async def _usable_email_auth_code(
     email: str,
     code: str,
 ) -> AuthEmailVerificationCode | AuthSetPasswordCode | PasswordResetCode:
-    now = _now()
     purpose_label = _purpose_label_for_model(model)
     user = await _find_user_by_normalized_email(session, email, for_update=True)
     if user is None:
@@ -401,6 +400,8 @@ async def _usable_email_auth_code(
         .order_by(model.created_at.desc())
         .with_for_update(),
     )
+    # Evaluate expiry only after the account and code locks are held.
+    now = _now()
     if (
         code_row is None
         or code_row.expires_at <= now
@@ -434,14 +435,15 @@ async def _usable_direct_set_password_handoff(
     except ValueError as exc:
         raise _invalid_or_expired_code_error("set-password") from exc
 
-    now = _now()
     usable_code = (
         AuthSetPasswordCode.code_hash == code_hash,
         AuthSetPasswordCode.consumed_at.is_(None),
-        AuthSetPasswordCode.expires_at > now,
     )
     user_id = await session.scalar(
-        select(AuthSetPasswordCode.user_id).where(*usable_code),
+        select(AuthSetPasswordCode.user_id).where(
+            *usable_code,
+            AuthSetPasswordCode.expires_at > _now(),
+        ),
     )
     if user_id is None or await _lock_user(session, user_id) is None:
         raise _invalid_or_expired_code_error("set-password")
@@ -449,7 +451,13 @@ async def _usable_direct_set_password_handoff(
     code_row = await session.scalar(
         select(AuthSetPasswordCode).where(*usable_code).with_for_update(),
     )
-    if code_row is None or not verify_token_hash(code, code_row.code_hash):
+    # Evaluate expiry only after the account and code locks are held.
+    now = _now()
+    if (
+        code_row is None
+        or code_row.expires_at <= now
+        or not verify_token_hash(code, code_row.code_hash)
+    ):
         raise _invalid_or_expired_code_error("set-password")
     return code_row
 
@@ -1335,10 +1343,12 @@ async def refresh_session(
     user_agent: str | None = None,
 ) -> AuthTokenResponse:
     refresh_token_hash = _refresh_token_hash_or_auth_error(refresh_token)
-    now = _now()
+    # Reject revoked or expired sessions before taking the account lock.
     session_user_id = await session.scalar(
         select(AuthSession.user_id).where(
             AuthSession.refresh_token_hash == refresh_token_hash,
+            AuthSession.revoked_at.is_(None),
+            AuthSession.expires_at > _now(),
         ),
     )
     if session_user_id is None:
@@ -1356,13 +1366,15 @@ async def refresh_session(
             AuthSession.refresh_token_hash == refresh_token_hash,
             AuthSession.user_id == user.id,
             AuthSession.revoked_at.is_(None),
-            AuthSession.expires_at > now,
         )
         .with_for_update(),
     )
-    if auth_session is None or not verify_token_hash(
-        refresh_token,
-        auth_session.refresh_token_hash,
+    # Evaluate expiry only after the account and session locks are held.
+    now = _now()
+    if (
+        auth_session is None
+        or auth_session.expires_at <= now
+        or not verify_token_hash(refresh_token, auth_session.refresh_token_hash)
     ):
         raise _authentication_error("Invalid refresh token")
 
