@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import unittest
-from contextlib import contextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
@@ -10,13 +11,24 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from app.core import rate_limits as login_rate_limits
 from app.core.config import get_settings
-from app.core.passwords import hash_password
-from app.db.models.auth import AuthLoginRateLimitBucket, AuthSession
+from app.core.passwords import hash_password, verify_password
+from app.db import session as db_session
+from app.db.models.auth import (
+    AuthLoginRateLimitBucket,
+    AuthSession,
+    PasswordResetCode,
+)
 from app.db.models.core import AppUser
 from app.db.session import AsyncSessionLocal, engine
 from app.main import app
@@ -24,7 +36,9 @@ from app.services import auth as auth_service
 
 TEST_PASSWORD = "Synthetic-login-password-1"
 WRONG_PASSWORD = "Synthetic-login-password-2"
+NEW_PASSWORD = "Synthetic-login-password-3"
 PASSWORD_HASH = hash_password(TEST_PASSWORD)
+RESET_CODE = "012345"
 
 WINDOW_SECONDS = 900
 PAIR_LIMIT = 5
@@ -44,6 +58,7 @@ START = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
 RATE_LIMITED_MESSAGE = "Too many login attempts. Please try again later."
 UNAVAILABLE_MESSAGE = "Login is temporarily unavailable. Please try again later."
 INVALID_CREDENTIALS_MESSAGE = "Invalid email or password"
+EMAIL_NOT_CONFIRMED_MESSAGE = "Email not confirmed"
 
 
 class _FrozenClock:
@@ -62,6 +77,38 @@ class _BrokenSessionFactory:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+
+
+class _ConstrainedPool:
+    """A deliberately small pool that counts every connection checkout."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self.engine = engine
+        self.checkouts = 0
+        event.listen(engine.pool, "checkout", self._count_checkout)
+
+    def _count_checkout(self, *args: Any) -> None:
+        self.checkouts += 1
+
+
+class _ReleaseFailingSession:
+    """Authentication session whose reservation release fails like a lost database."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        table = getattr(statement, "table", None)
+        if table is not None and table.name == AuthLoginRateLimitBucket.__tablename__:
+            raise OperationalError(
+                "UPDATE auth_login_rate_limit_buckets",
+                {},
+                Exception("connection lost"),
+            )
+        return await self._session.execute(statement, *args, **kwargs)
 
 
 class LoginRateLimitTests(unittest.IsolatedAsyncioTestCase):
@@ -218,6 +265,89 @@ class LoginRateLimitTests(unittest.IsolatedAsyncioTestCase):
                 ),
             )
         return len(rows)
+
+    async def _active_session_count(self, user_id: UUID) -> int:
+        async with AsyncSessionLocal() as session:
+            rows = list(
+                await session.scalars(
+                    select(AuthSession).where(
+                        AuthSession.user_id == user_id,
+                        AuthSession.revoked_at.is_(None),
+                    ),
+                ),
+            )
+        return len(rows)
+
+    async def _stored_user(self, user_id: UUID) -> AppUser:
+        async with AsyncSessionLocal() as session:
+            stored = await session.get(AppUser, user_id)
+        assert stored is not None
+        return stored
+
+    async def _add_password_reset_code(self, user_id: UUID, code: str) -> None:
+        now = datetime.now(UTC)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    PasswordResetCode(
+                        id=uuid4(),
+                        user_id=user_id,
+                        code_hash=auth_service._email_code_hash(
+                            purpose=auth_service._purpose_for_model(PasswordResetCode),
+                            user_id=user_id,
+                            code=code,
+                        ),
+                        expires_at=now + timedelta(hours=1),
+                        created_at=now,
+                        updated_at=now,
+                    ),
+                )
+
+    async def _release_reservation(
+        self,
+        reservation: login_rate_limits.LoginRateLimitReservation,
+    ) -> None:
+        """Release inside a caller-owned transaction, as the login service does."""
+        session = db_session.AsyncSessionLocal()
+        try:
+            await login_rate_limits.release_login_pair_reservation(session, reservation)
+            await session.commit()
+        finally:
+            await session.close()
+
+    @asynccontextmanager
+    async def _constrained_pool(
+        self,
+        *,
+        pool_size: int,
+        max_overflow: int = 0,
+        pool_timeout: float = 30.0,
+    ) -> AsyncIterator[_ConstrainedPool]:
+        """Route authentication and rate-limit work through one small pool."""
+        constrained_engine = create_async_engine(
+            get_settings().db_dsn,
+            pool_pre_ping=True,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            pool_timeout=pool_timeout,
+        )
+        constrained_sessions = async_sessionmaker(
+            constrained_engine,
+            expire_on_commit=False,
+        )
+        pool = _ConstrainedPool(constrained_engine)
+        try:
+            with (
+                patch.object(
+                    login_rate_limits,
+                    "AsyncSessionLocal",
+                    constrained_sessions,
+                ),
+                patch.object(db_session, "AsyncSessionLocal", constrained_sessions),
+            ):
+                yield pool
+        finally:
+            await constrained_engine.dispose()
 
     # -- account/IP dimension -------------------------------------------
 
@@ -565,23 +695,25 @@ class LoginRateLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._session_count(user.id), 2)
 
     async def test_expired_reservation_cannot_modify_a_newer_bucket(self) -> None:
-        stale = await self._admit("expiry@example.invalid", CLIENT_IP)
+        async with self._constrained_pool(pool_size=1, pool_timeout=5.0):
+            stale = await self._admit("expiry@example.invalid", CLIENT_IP)
 
-        self.clock.advance(WINDOW_SECONDS + 1)
-        fresh = await self._admit("expiry@example.invalid", CLIENT_IP)
+            self.clock.advance(WINDOW_SECONDS + 1)
+            fresh = await self._admit("expiry@example.invalid", CLIENT_IP)
 
-        before = await self._single_row(PAIR_SCOPE)
-        self.assertEqual(before.attempt_count, 1)
-        self.assertEqual(before.id, stale.pair_bucket_id)
-        self.assertNotEqual(before.window_started_at, stale.pair_window_started_at)
+            before = await self._single_row(PAIR_SCOPE)
+            self.assertEqual(before.attempt_count, 1)
+            self.assertEqual(before.id, stale.pair_bucket_id)
+            self.assertNotEqual(before.window_started_at, stale.pair_window_started_at)
 
-        await login_rate_limits.release_login_pair_reservation(stale)
+            await self._release_reservation(stale)
 
-        after = await self._single_row(PAIR_SCOPE)
-        self.assertEqual(after.attempt_count, 1)
-        self.assertEqual(after.window_started_at, before.window_started_at)
+            after = await self._single_row(PAIR_SCOPE)
+            self.assertEqual(after.attempt_count, 1)
+            self.assertEqual(after.window_started_at, before.window_started_at)
 
-        await login_rate_limits.release_login_pair_reservation(fresh)
+            await self._release_reservation(fresh)
+
         self.assertEqual((await self._single_row(PAIR_SCOPE)).attempt_count, 0)
 
     # -- trusted network identity ---------------------------------------
@@ -730,3 +862,188 @@ class LoginRateLimitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row.bucket_key, "login-endpoint")
             else:
                 self.assertTrue(row.bucket_key.startswith("hmac-sha256-v1:"))
+
+    # -- constrained connection pool ------------------------------------
+
+    async def test_successful_login_does_not_acquire_a_nested_connection(
+        self,
+    ) -> None:
+        user = await self._create_user()
+
+        async with self._constrained_pool(pool_size=1, pool_timeout=5.0) as pool:
+            response = await self._login(user.email, TEST_PASSWORD)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        # Admission, the bounded cleanup and the authentication transaction:
+        # releasing on a connection of its own would need a fourth checkout,
+        # which this pool cannot provide.
+        self.assertEqual(pool.checkouts, 3)
+        self.assertEqual(await self._attempt_count(PAIR_SCOPE), 0)
+        self.assertEqual(await self._attempt_count(IP_SCOPE), 1)
+        self.assertEqual(await self._attempt_count(GLOBAL_SCOPE), 1)
+        self.assertEqual(await self._session_count(user.id), 1)
+
+    async def test_concurrent_successful_logins_do_not_starve_a_constrained_pool(
+        self,
+    ) -> None:
+        users = [await self._create_user() for _ in range(4)]
+
+        async with self._constrained_pool(pool_size=2):
+            responses = await asyncio.gather(
+                *[self._login(user.email, TEST_PASSWORD) for user in users],
+            )
+
+        for response in responses:
+            self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(await self._attempt_count(PAIR_SCOPE), 0)
+        self.assertEqual(await self._attempt_count(IP_SCOPE), len(users))
+        self.assertEqual(await self._attempt_count(GLOBAL_SCOPE), len(users))
+        for user in users:
+            self.assertEqual(await self._session_count(user.id), 1)
+
+    async def test_concurrent_success_and_failure_keep_counters_under_a_small_pool(
+        self,
+    ) -> None:
+        user = await self._create_user()
+
+        async with self._constrained_pool(pool_size=2):
+            responses = await asyncio.gather(
+                *[self._login(user.email, WRONG_PASSWORD) for _ in range(3)],
+                *[self._login(user.email, TEST_PASSWORD) for _ in range(2)],
+            )
+
+        self.assertEqual(
+            sorted(response.status_code for response in responses),
+            [200, 200, 401, 401, 401],
+        )
+        # The three failures stay consumed; only the valid attempts are released.
+        self.assertEqual(await self._attempt_count(PAIR_SCOPE), 3)
+        self.assertEqual(await self._attempt_count(IP_SCOPE), 5)
+        self.assertEqual(await self._attempt_count(GLOBAL_SCOPE), 5)
+        self.assertEqual(await self._session_count(user.id), 2)
+
+    async def test_failed_login_admission_stays_committed_under_a_small_pool(
+        self,
+    ) -> None:
+        user = await self._create_user()
+
+        async with self._constrained_pool(pool_size=1, pool_timeout=5.0):
+            session = db_session.AsyncSessionLocal()
+            try:
+                with self.assertRaises(HTTPException) as raised:
+                    await auth_service.login_password_user(
+                        session,
+                        email=user.email,
+                        password=WRONG_PASSWORD,
+                        ip_address=CLIENT_IP,
+                    )
+                self.assertEqual(raised.exception.status_code, 401)
+                await session.rollback()
+            finally:
+                await session.close()
+
+        self.assertEqual(await self._attempt_count(PAIR_SCOPE), 1)
+        self.assertEqual(await self._attempt_count(IP_SCOPE), 1)
+        self.assertEqual(await self._attempt_count(GLOBAL_SCOPE), 1)
+
+    async def test_valid_password_requiring_verification_releases_its_reservation(
+        self,
+    ) -> None:
+        user = await self._create_user(email_verified=False)
+
+        async with self._constrained_pool(pool_size=1, pool_timeout=5.0):
+            response = await self._login(user.email, TEST_PASSWORD)
+
+        self.assertEqual(response.status_code, 403, response.text)
+        body = response.json()
+        self.assertEqual(body["error"]["code"], "forbidden")
+        self.assertEqual(body["error"]["message"], EMAIL_NOT_CONFIRMED_MESSAGE)
+        # The release was committed before the response was raised, and no
+        # authenticated session exists.
+        self.assertEqual(await self._attempt_count(PAIR_SCOPE), 0)
+        self.assertEqual(await self._attempt_count(IP_SCOPE), 1)
+        self.assertEqual(await self._attempt_count(GLOBAL_SCOPE), 1)
+        self.assertEqual(await self._session_count(user.id), 0)
+
+    async def test_reservation_finalization_failure_fails_closed(self) -> None:
+        user = await self._create_user()
+
+        async with self._constrained_pool(pool_size=1, pool_timeout=5.0):
+            session = _ReleaseFailingSession(db_session.AsyncSessionLocal())
+            try:
+                with self.assertLogs(login_rate_limits.logger, level="WARNING") as logs:
+                    with self.assertRaises(HTTPException) as raised:
+                        await auth_service.login_password_user(
+                            session,
+                            email=user.email,
+                            password=TEST_PASSWORD,
+                            ip_address=CLIENT_IP,
+                        )
+            finally:
+                await session.close()
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(raised.exception.detail["code"], "service_unavailable")
+        self.assertEqual(raised.exception.detail["message"], UNAVAILABLE_MESSAGE)
+        self.assertNotIn("UPDATE", str(raised.exception.detail))
+        # Admission stays committed, while the release and the incomplete
+        # authentication work were rolled back together.
+        self.assertEqual(await self._attempt_count(PAIR_SCOPE), 1)
+        self.assertEqual(await self._attempt_count(IP_SCOPE), 1)
+        self.assertEqual(await self._attempt_count(GLOBAL_SCOPE), 1)
+        self.assertEqual(await self._session_count(user.id), 0)
+        self.assertIsNone((await self._stored_user(user.id)).last_login_at)
+
+        diagnostics = " ".join(logs.output)
+        self.assertNotIn(user.email, diagnostics)
+        self.assertNotIn(CLIENT_IP, diagnostics)
+        self.assertNotIn("UPDATE", diagnostics)
+
+    async def test_password_reset_serialization_holds_under_a_constrained_pool(
+        self,
+    ) -> None:
+        user = await self._create_user()
+        await self._add_password_reset_code(user.id, RESET_CODE)
+
+        async with self._constrained_pool(pool_size=2):
+            login_response, reset_response = await asyncio.gather(
+                self._login(user.email, TEST_PASSWORD),
+                self._post(
+                    "/auth/confirm-password-reset",
+                    {
+                        "email": user.email,
+                        "code": RESET_CODE,
+                        "new_password": NEW_PASSWORD,
+                    },
+                ),
+            )
+
+        self.assertEqual(reset_response.status_code, 200, reset_response.text)
+        stored = await self._stored_user(user.id)
+        self.assertEqual(stored.auth_token_version, 1)
+        self.assertTrue(verify_password(NEW_PASSWORD, stored.password_hash))
+        self.assertFalse(verify_password(TEST_PASSWORD, stored.password_hash))
+        self.assertEqual(await self._active_session_count(user.id), 0)
+
+        if login_response.status_code == 200:
+            # The reset revoked the session the login created; nothing survives.
+            tokens = login_response.json()
+            transport = httpx.ASGITransport(app=app, client=(CLIENT_IP, 41234))
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://testserver",
+            ) as client:
+                me = await client.get(
+                    "/auth/me",
+                    headers={"Authorization": f"Bearer {tokens['access_token']}"},
+                )
+                refreshed = await client.post(
+                    "/auth/refresh",
+                    json={"refresh_token": tokens["refresh_token"]},
+                )
+            self.assertEqual(me.status_code, 401)
+            self.assertEqual(refreshed.status_code, 401)
+        else:
+            # The login lost the race and saw the password the reset applied.
+            self.assertEqual(login_response.status_code, 401, login_response.text)
+            self.assertEqual(await self._session_count(user.id), 0)

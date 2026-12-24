@@ -135,7 +135,10 @@ class InMemoryAuthEmailRateLimiter:
 # fixed order inside one transaction. A denied attempt rolls the whole
 # transaction back, so it consumes nothing, extends no window and creates no
 # bucket row. Counters are committed before password verification, so they
-# survive a rollback of the authentication transaction.
+# survive a rollback of the authentication transaction. A valid password
+# releases its own reservation inside that authentication transaction, so
+# finalization never needs a second pooled connection while the account lock
+# is held.
 #
 # Cardinality and cleanup: bucket rows are created only for admitted attempts,
 # and expired rows are deleted in bounded batches on login traffic. During
@@ -377,33 +380,34 @@ async def admit_login_attempt(
 
 
 async def release_login_pair_reservation(
+    session: AsyncSession,
     reservation: LoginRateLimitReservation,
 ) -> None:
     """Release only the account/IP reservation made by one valid password.
 
-    The update is bound to the reserved bucket identity and window, so it can
-    never erase unrelated failures and can never modify a newer bucket created
-    after the reserved window expired.
+    The statement runs inside the caller's transaction, so a login that already
+    holds the account lock never needs a second pooled connection; the caller
+    owns the commit. The update is bound to the reserved bucket identity and
+    window, so it can never erase unrelated failures and can never modify a
+    newer bucket created after the reserved window expired.
     """
     now = _utcnow()
     try:
-        async with AsyncSessionLocal() as session:
-            async with session.begin():
-                await session.execute(
-                    update(AuthLoginRateLimitBucket)
-                    .where(
-                        AuthLoginRateLimitBucket.id == reservation.pair_bucket_id,
-                        AuthLoginRateLimitBucket.scope == _LOGIN_SCOPE_ACCOUNT_IP,
-                        AuthLoginRateLimitBucket.window_started_at
-                        == reservation.pair_window_started_at,
-                        AuthLoginRateLimitBucket.expires_at > now,
-                        AuthLoginRateLimitBucket.attempt_count > 0,
-                    )
-                    .values(
-                        attempt_count=AuthLoginRateLimitBucket.attempt_count - 1,
-                        updated_at=now,
-                    )
-                )
+        await session.execute(
+            update(AuthLoginRateLimitBucket)
+            .where(
+                AuthLoginRateLimitBucket.id == reservation.pair_bucket_id,
+                AuthLoginRateLimitBucket.scope == _LOGIN_SCOPE_ACCOUNT_IP,
+                AuthLoginRateLimitBucket.window_started_at
+                == reservation.pair_window_started_at,
+                AuthLoginRateLimitBucket.expires_at > now,
+                AuthLoginRateLimitBucket.attempt_count > 0,
+            )
+            .values(
+                attempt_count=AuthLoginRateLimitBucket.attempt_count - 1,
+                updated_at=now,
+            ),
+        )
     except _STORAGE_ERRORS:
         logger.warning("Login rate-limit storage is unavailable")
         raise LoginRateLimitUnavailable() from None

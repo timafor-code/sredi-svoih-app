@@ -10,7 +10,7 @@ from uuid import UUID
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -296,12 +296,25 @@ async def _admit_login_attempt(
         raise _login_rate_limit_unavailable_error() from None
 
 
-async def _release_login_pair_reservation(
+async def _finalize_login_reservation(
+    session: AsyncSession,
     reservation: LoginRateLimitReservation,
 ) -> None:
+    """Release this request's reservation and commit the authentication work.
+
+    The release runs inside the authentication transaction, so a successful
+    login never acquires a second pooled connection while it holds the account
+    lock. A storage failure rolls the whole transaction back and fails closed
+    with the safe service-unavailable response.
+    """
     try:
-        await release_login_pair_reservation(reservation)
-    except LoginRateLimitUnavailable:
+        await release_login_pair_reservation(session, reservation)
+        await session.commit()
+    except (LoginRateLimitUnavailable, SQLAlchemyError, OSError, TimeoutError):
+        try:
+            await session.rollback()
+        except (SQLAlchemyError, OSError, TimeoutError):
+            pass
         raise _login_rate_limit_unavailable_error() from None
 
 
@@ -1371,7 +1384,7 @@ async def login_password_user(
 ) -> AuthTokenResponse:
     normalized_email = normalize_email(email)
     # Reserve capacity in every dimension before any expensive password work.
-    # The limiter commits in its own transaction, so a failed login keeps its
+    # Admission commits in its own transaction, so a failed login keeps its
     # reservation even when this authentication transaction rolls back.
     reservation = await _admit_login_attempt(
         normalized_email=normalized_email,
@@ -1391,11 +1404,11 @@ async def login_password_user(
     ):
         raise _authentication_error("Invalid email or password")
 
-    # A valid password releases only its own reservation; unrelated concurrent
-    # failures in the same bucket are preserved.
-    await _release_login_pair_reservation(reservation)
-
     if _requires_email_verification(user):
+        # A valid password releases only its own reservation. Commit it before
+        # raising, so this response cannot roll the release back, and create no
+        # authenticated session.
+        await _finalize_login_reservation(session, reservation)
         raise _email_verification_required_error()
 
     now = _now()
@@ -1416,7 +1429,10 @@ async def login_password_user(
     # Issue the access token while the account lock is still held, so a
     # concurrent password reset can only invalidate it, never inherit it.
     response = _token_response(user, refresh_token)
-    await session.commit()
+    # A valid password releases only its own reservation; unrelated concurrent
+    # failures in the same bucket are preserved. Finalizing inside this
+    # transaction keeps the account lock and needs no second connection.
+    await _finalize_login_reservation(session, reservation)
 
     return response
 
