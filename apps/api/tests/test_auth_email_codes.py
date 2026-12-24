@@ -11,8 +11,9 @@ from uuid import UUID, uuid4
 import httpx
 from sqlalchemy import delete, select, text
 
-from app.core.passwords import hash_password
+from app.core.passwords import hash_password, verify_password
 from app.core.config import Settings
+from app.core.tokens import create_access_token, create_refresh_token
 from app.db.models.auth import (
     AuthEmailVerificationCode,
     AuthSession,
@@ -43,6 +44,7 @@ from app.services.transactional_email_branding import (
 
 
 TEST_PASSWORD = "Synthetic-password-1"
+RESET_NEW_PASSWORD = "Synthetic-password-2"
 TEST_CODE = "012345"
 
 
@@ -85,6 +87,7 @@ class AuthEmailCodeTests(unittest.IsolatedAsyncioTestCase):
         email: str,
         password_hash: str | None = TEST_PASSWORD,
         email_verified: bool = True,
+        auth_token_version: int = 0,
     ) -> AppUser:
         user = AppUser(
             id=uuid4(),
@@ -93,6 +96,7 @@ class AuthEmailCodeTests(unittest.IsolatedAsyncioTestCase):
             account_origin="password_signup",
             claim_state="claimed" if password_hash else "unclaimed",
             email_verified_at=datetime.now(UTC) if email_verified else None,
+            auth_token_version=auth_token_version,
         )
         async with AsyncSessionLocal() as session:
             async with session.begin():
@@ -725,6 +729,311 @@ class AuthEmailCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(surviving_user)
         self.assertIsNotNone(surviving_profile)
         self.assertIsNotNone(surviving_registration)
+
+    async def _get(self, path: str, *, token: str) -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            return await client.get(
+                path,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+    async def _reset_password(
+        self,
+        email: str,
+        code: str,
+        new_password: str,
+    ) -> httpx.Response:
+        return await self._post(
+            "/auth/confirm-password-reset",
+            {"email": email, "code": code, "new_password": new_password},
+        )
+
+    async def _add_sessions(
+        self,
+        user_id: UUID,
+        *,
+        devices: int = 1,
+    ) -> tuple[list[str], list[UUID]]:
+        now = datetime.now(UTC)
+        refresh_tokens = [create_refresh_token() for _ in range(devices)]
+        session_ids = [uuid4() for _ in range(devices)]
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                for refresh_token, session_id in zip(
+                    refresh_tokens,
+                    session_ids,
+                    strict=True,
+                ):
+                    session.add(
+                        AuthSession(
+                            id=session_id,
+                            user_id=user_id,
+                            refresh_token_hash=hash_token(refresh_token),
+                            expires_at=now + timedelta(hours=1),
+                            created_at=now,
+                            updated_at=now,
+                        ),
+                    )
+        return refresh_tokens, session_ids
+
+    async def _add_code_row(
+        self,
+        model: type[AuthEmailVerificationCode]
+        | type[PasswordResetCode]
+        | type[AuthSetPasswordCode],
+        user_id: UUID,
+        *,
+        code: str | None = None,
+        created_at: datetime | None = None,
+        expires_at: datetime | None = None,
+    ) -> UUID:
+        now = datetime.now(UTC)
+        issued_at = created_at or now
+        if code is None:
+            code_hash = f"{model.__tablename__}-{uuid4().hex}"
+        else:
+            code_hash = auth_service._email_code_hash(
+                purpose=auth_service._purpose_for_model(model),
+                user_id=user_id,
+                code=code,
+            )
+        code_id = uuid4()
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    model(
+                        id=code_id,
+                        user_id=user_id,
+                        code_hash=code_hash,
+                        expires_at=expires_at or now + timedelta(hours=1),
+                        created_at=issued_at,
+                        updated_at=issued_at,
+                    ),
+                )
+        return code_id
+
+    async def _credentials_state(self, user_id: UUID) -> tuple[str | None, int]:
+        async with AsyncSessionLocal() as session:
+            stored = await session.get(AppUser, user_id)
+        assert stored is not None
+        return stored.password_hash, stored.auth_token_version
+
+    async def _session_rows(self, session_ids: list[UUID]) -> list[AuthSession]:
+        async with AsyncSessionLocal() as session:
+            rows = [await session.get(AuthSession, session_id) for session_id in session_ids]
+        return [row for row in rows if row is not None]
+
+    async def test_password_reset_revokes_sessions_and_credentials(self) -> None:
+        email = self._email()
+        user = await self._create_user(email=email, auth_token_version=2)
+        code = await self._issue_email_code(PasswordResetCode, user)
+        await self._add_code_row(PasswordResetCode, user.id)
+        set_password_code_id = await self._add_code_row(AuthSetPasswordCode, user.id)
+        refresh_tokens, session_ids = await self._add_sessions(user.id, devices=2)
+        old_access_token = create_access_token(user.id, auth_token_version=2)
+
+        reset = await self._reset_password(email, code, RESET_NEW_PASSWORD)
+
+        self.assertEqual(reset.status_code, 200, reset.text)
+        self.assertEqual(reset.json(), {"ok": True})
+        async with AsyncSessionLocal() as session:
+            stored = await session.get(AppUser, user.id)
+            reset_codes = list(
+                await session.scalars(
+                    select(PasswordResetCode).where(PasswordResetCode.user_id == user.id),
+                ),
+            )
+            set_password_code = await session.get(AuthSetPasswordCode, set_password_code_id)
+        sessions = await self._session_rows(session_ids)
+        assert stored is not None
+        assert set_password_code is not None
+        self.assertEqual(stored.auth_token_version, 3)
+        self.assertTrue(verify_password(RESET_NEW_PASSWORD, stored.password_hash))
+        self.assertFalse(verify_password(TEST_PASSWORD, stored.password_hash))
+        self.assertEqual(len(sessions), 2)
+        for auth_session in sessions:
+            self.assertIsNotNone(auth_session.revoked_at)
+            self.assertEqual(auth_session.updated_at, auth_session.revoked_at)
+        self.assertEqual(len(reset_codes), 2)
+        self.assertTrue(all(item.consumed_at is not None for item in reset_codes))
+        self.assertIsNotNone(set_password_code.consumed_at)
+
+        for refresh_token in refresh_tokens:
+            refreshed = await self._post("/auth/refresh", {"refresh_token": refresh_token})
+            self.assertEqual(refreshed.status_code, 401)
+        old_access = await self._get("/auth/me", token=old_access_token)
+        self.assertEqual(old_access.status_code, 401)
+
+        old_login = await self._post("/auth/login", {"email": email, "password": TEST_PASSWORD})
+        self.assertEqual(old_login.status_code, 401)
+        new_login = await self._post(
+            "/auth/login",
+            {"email": email, "password": RESET_NEW_PASSWORD},
+        )
+        self.assertEqual(new_login.status_code, 200, new_login.text)
+        new_access = await self._get("/auth/me", token=new_login.json()["access_token"])
+        self.assertEqual(new_access.status_code, 200)
+
+        replay = await self._reset_password(email, code, RESET_NEW_PASSWORD)
+        self.assertEqual(replay.status_code, 400)
+        self.assertEqual(
+            replay.json()["error"]["message"],
+            "Invalid or expired password reset code",
+        )
+
+    async def test_invalid_or_expired_reset_code_leaves_credentials_unchanged(self) -> None:
+        now = datetime.now(UTC)
+        email = self._email()
+        user = await self._create_user(email=email)
+        code = await self._issue_email_code(PasswordResetCode, user)
+        _, session_ids = await self._add_sessions(user.id, devices=2)
+        password_hash, token_version = await self._credentials_state(user.id)
+
+        wrong_code = await self._reset_password(email, "999999", RESET_NEW_PASSWORD)
+        unknown_email = await self._reset_password(self._email(), code, RESET_NEW_PASSWORD)
+
+        expired_email = self._email()
+        expired_user = await self._create_user(email=expired_email)
+        expired_code_id = await self._add_code_row(
+            PasswordResetCode,
+            expired_user.id,
+            code=TEST_CODE,
+            created_at=now - timedelta(hours=2),
+            expires_at=now - timedelta(hours=1),
+        )
+        _, expired_session_ids = await self._add_sessions(expired_user.id)
+        expired_hash, expired_version = await self._credentials_state(expired_user.id)
+        expired_code = await self._reset_password(
+            expired_email,
+            TEST_CODE,
+            RESET_NEW_PASSWORD,
+        )
+
+        for response in (wrong_code, unknown_email, expired_code):
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(await self._credentials_state(user.id), (password_hash, token_version))
+        self.assertTrue(
+            all(item.revoked_at is None for item in await self._session_rows(session_ids)),
+        )
+        code_row = await self._code_row(PasswordResetCode, user.id)
+        self.assertEqual(code_row.attempt_count, 1)
+        self.assertIsNone(code_row.consumed_at)
+
+        self.assertEqual(
+            await self._credentials_state(expired_user.id),
+            (expired_hash, expired_version),
+        )
+        self.assertTrue(
+            all(
+                item.revoked_at is None
+                for item in await self._session_rows(expired_session_ids)
+            ),
+        )
+        async with AsyncSessionLocal() as session:
+            expired_row = await session.get(PasswordResetCode, expired_code_id)
+        assert expired_row is not None
+        self.assertEqual(expired_row.attempt_count, 0)
+        self.assertIsNone(expired_row.consumed_at)
+
+        recovered = await self._reset_password(email, code, RESET_NEW_PASSWORD)
+        self.assertEqual(recovered.status_code, 200, recovered.text)
+
+    async def test_password_reset_failed_attempts_burn_code_without_revoking(self) -> None:
+        email = self._email()
+        user = await self._create_user(email=email)
+        code = await self._issue_email_code(PasswordResetCode, user)
+        _, session_ids = await self._add_sessions(user.id, devices=2)
+        password_hash, token_version = await self._credentials_state(user.id)
+
+        for expected_attempt_count in range(1, 6):
+            response = await self._reset_password(email, "999999", RESET_NEW_PASSWORD)
+            self.assertEqual(response.status_code, 400)
+            row = await self._code_row(PasswordResetCode, user.id)
+            self.assertEqual(row.attempt_count, expected_attempt_count)
+            self.assertEqual(row.consumed_at is None, expected_attempt_count < 5)
+
+        burned = await self._reset_password(email, code, RESET_NEW_PASSWORD)
+        self.assertEqual(burned.status_code, 400)
+        self.assertEqual(await self._credentials_state(user.id), (password_hash, token_version))
+        self.assertTrue(
+            all(item.revoked_at is None for item in await self._session_rows(session_ids)),
+        )
+
+    async def test_password_reset_leaves_other_users_untouched(self) -> None:
+        email = self._email()
+        user = await self._create_user(email=email)
+        other = await self._create_user(email=self._email())
+        code = await self._issue_email_code(PasswordResetCode, user)
+        await self._issue_email_code(PasswordResetCode, other)
+        await self._add_sessions(user.id)
+        other_refresh_tokens, other_session_ids = await self._add_sessions(other.id, devices=2)
+        other_access_token = create_access_token(other.id)
+
+        reset = await self._reset_password(email, code, RESET_NEW_PASSWORD)
+
+        self.assertEqual(reset.status_code, 200, reset.text)
+        other_hash, other_version = await self._credentials_state(other.id)
+        self.assertEqual(other_version, 0)
+        self.assertTrue(verify_password(TEST_PASSWORD, other_hash))
+        self.assertTrue(
+            all(item.revoked_at is None for item in await self._session_rows(other_session_ids)),
+        )
+        other_code_row = await self._code_row(PasswordResetCode, other.id)
+        self.assertIsNone(other_code_row.consumed_at)
+        me = await self._get("/auth/me", token=other_access_token)
+        self.assertEqual(me.status_code, 200)
+        refreshed = await self._post(
+            "/auth/refresh",
+            {"refresh_token": other_refresh_tokens[0]},
+        )
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+
+    async def test_password_reset_failure_rolls_back_credential_revocation(self) -> None:
+        email = self._email()
+        user = await self._create_user(email=email)
+        code = await self._issue_email_code(PasswordResetCode, user)
+        set_password_code_id = await self._add_code_row(AuthSetPasswordCode, user.id)
+        _, session_ids = await self._add_sessions(user.id, devices=2)
+        password_hash, token_version = await self._credentials_state(user.id)
+        original_invalidate = auth_service._invalidate_user_auth_codes
+
+        async def failing_invalidate(session, model, *, user_id, now):
+            if model is AuthSetPasswordCode:
+                raise RuntimeError("synthetic revocation failure")
+            await original_invalidate(session, model, user_id=user_id, now=now)
+
+        async with AsyncSessionLocal() as session:
+            with patch.object(
+                auth_service,
+                "_invalidate_user_auth_codes",
+                failing_invalidate,
+            ):
+                with self.assertRaises(RuntimeError):
+                    await auth_service.confirm_password_reset(
+                        session,
+                        email=email,
+                        code=code,
+                        new_password=RESET_NEW_PASSWORD,
+                    )
+            await session.rollback()
+
+        self.assertEqual(await self._credentials_state(user.id), (password_hash, token_version))
+        self.assertTrue(
+            all(item.revoked_at is None for item in await self._session_rows(session_ids)),
+        )
+        code_row = await self._code_row(PasswordResetCode, user.id)
+        self.assertIsNone(code_row.consumed_at)
+        async with AsyncSessionLocal() as session:
+            set_password_code = await session.get(AuthSetPasswordCode, set_password_code_id)
+        assert set_password_code is not None
+        self.assertIsNone(set_password_code.consumed_at)
+
+        recovered = await self._reset_password(email, code, RESET_NEW_PASSWORD)
+        self.assertEqual(recovered.status_code, 200, recovered.text)
 
 
 if __name__ == "__main__":
