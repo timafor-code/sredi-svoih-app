@@ -330,3 +330,59 @@ class PrivacyAccessSession(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = timestamptz_now()
+
+
+class AuthLoginRateLimitBucket(Base):
+    """Pseudonymous, expiring counters for password-login admission control.
+
+    Rows never reference an account and never store raw email addresses, raw
+    IP addresses, passwords or tokens: ``bucket_key`` holds a purpose-separated
+    HMAC digest only. One row exists per ``(scope, bucket_key)``; an expired row
+    is reset in place by the next admitted attempt, so a key never accumulates
+    more than one bucket.
+    """
+
+    __tablename__ = "auth_login_rate_limit_buckets"
+    __table_args__ = (
+        CheckConstraint(
+            "btrim(scope) <> ''",
+            name="auth_login_rate_limit_buckets_scope_not_empty",
+        ),
+        CheckConstraint(
+            "btrim(bucket_key) <> ''",
+            name="auth_login_rate_limit_buckets_bucket_key_not_empty",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="auth_login_rate_limit_buckets_attempt_count_check",
+        ),
+        CheckConstraint(
+            "expires_at > window_started_at",
+            name="auth_login_rate_limit_buckets_window_check",
+        ),
+        UniqueConstraint(
+            "scope",
+            "bucket_key",
+            name="auth_login_rate_limit_buckets_scope_bucket_key_key",
+        ),
+        Index("auth_login_rate_limit_buckets_expires_at_idx", "expires_at"),
+    )
+
+    id: Mapped[UUID] = uuid_pk()
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    bucket_key: Mapped[str] = mapped_column(Text, nullable=False)
+    window_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default="0",
+    )
+    created_at: Mapped[datetime] = timestamptz_now()
+    updated_at: Mapped[datetime] = timestamptz_now()

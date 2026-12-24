@@ -185,6 +185,17 @@ class Settings(BaseSettings):
     api_email_smtp_starttls: bool = True
     api_auth_email_rate_limit_window_seconds: int = Field(default=900, gt=0)
     api_auth_email_rate_limit_max_attempts: int = Field(default=5, gt=0)
+    # Password-login admission control (POST /auth/login) only. These settings
+    # do not affect the OTP, password-reset email, privacy-email or
+    # web-registration rate-limit policies.
+    api_login_rate_limit_window_seconds: int = Field(default=900, ge=60, le=86400)
+    api_login_pair_failure_rate_limit_max_attempts: int = Field(
+        default=5,
+        ge=1,
+        le=100,
+    )
+    api_login_ip_rate_limit_max_attempts: int = Field(default=60, ge=1, le=10000)
+    api_login_global_rate_limit_max_attempts: int = Field(default=600, ge=1, le=100000)
     api_privacy_email_rate_limit_window_seconds: int = Field(default=900, gt=0)
     api_privacy_email_rate_limit_max_attempts: int = Field(default=5, gt=0)
     api_privacy_access_code_ttl_minutes: int = Field(default=15, ge=1, le=120)

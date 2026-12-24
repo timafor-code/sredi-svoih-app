@@ -17,7 +17,14 @@ from starlette.concurrency import run_in_threadpool
 from app.core.config import get_settings
 from app.core.hashids import hash_ip_optional, hash_user_agent_optional
 from app.core.passwords import hash_password, verify_password
-from app.core.rate_limits import InMemoryAuthEmailRateLimiter
+from app.core.rate_limits import (
+    InMemoryAuthEmailRateLimiter,
+    LoginRateLimitDenied,
+    LoginRateLimitReservation,
+    LoginRateLimitUnavailable,
+    admit_login_attempt,
+    release_login_pair_reservation,
+)
 from app.core.tokens import create_access_token, create_refresh_token
 from app.db.models.auth import (
     AuthEmailVerificationCode,
@@ -249,6 +256,72 @@ def _consume_auth_email_rate_limit(purpose: str, normalized_email: str) -> None:
             detail="Too many auth email requests",
             headers={"Retry-After": str(decision.retry_after_seconds)},
         )
+
+
+def _login_rate_limited_error(retry_after_seconds: int) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail={
+            "code": "rate_limited",
+            "message": "Too many login attempts. Please try again later.",
+        },
+        headers={"Retry-After": str(retry_after_seconds)},
+    )
+
+
+def _login_rate_limit_unavailable_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "code": "service_unavailable",
+            "message": "Login is temporarily unavailable. Please try again later.",
+        },
+    )
+
+
+async def _admit_login_attempt(
+    *,
+    normalized_email: str,
+    ip_address: str | None,
+) -> LoginRateLimitReservation:
+    """Reserve login capacity before any expensive password work."""
+    try:
+        return await admit_login_attempt(
+            normalized_email=normalized_email,
+            client_address=ip_address,
+        )
+    except LoginRateLimitDenied as exc:
+        raise _login_rate_limited_error(exc.retry_after_seconds) from None
+    except LoginRateLimitUnavailable:
+        raise _login_rate_limit_unavailable_error() from None
+
+
+async def _release_login_pair_reservation(
+    reservation: LoginRateLimitReservation,
+) -> None:
+    try:
+        await release_login_pair_reservation(reservation)
+    except LoginRateLimitUnavailable:
+        raise _login_rate_limit_unavailable_error() from None
+
+
+_DUMMY_PASSWORD_HASH: str | None = None
+
+
+def _dummy_password_hash() -> str:
+    """Return a fixed-cost hash that equalizes work for unknown accounts."""
+    global _DUMMY_PASSWORD_HASH
+    if _DUMMY_PASSWORD_HASH is None:
+        _DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
+    return _DUMMY_PASSWORD_HASH
+
+
+def _verify_login_password(password: str, user: AppUser | None) -> bool:
+    """Verify a password with equivalent work for known and unknown accounts."""
+    if user is None or not user.password_hash:
+        return verify_password(password, _dummy_password_hash())
+
+    return verify_password(password, user.password_hash)
 
 
 def _invalid_or_expired_code_error(purpose_label: str) -> HTTPException:
@@ -1297,17 +1370,30 @@ async def login_password_user(
     user_agent: str | None = None,
 ) -> AuthTokenResponse:
     normalized_email = normalize_email(email)
+    # Reserve capacity in every dimension before any expensive password work.
+    # The limiter commits in its own transaction, so a failed login keeps its
+    # reservation even when this authentication transaction rolls back.
+    reservation = await _admit_login_attempt(
+        normalized_email=normalized_email,
+        ip_address=ip_address,
+    )
+
     user = await _find_user_by_normalized_email(
         session,
         normalized_email,
         for_update=True,
     )
+    password_verified = _verify_login_password(password, user)
     if (
         user is None
         or user.status != authorization_service.ACTIVE_STATUS
-        or not verify_password(password, user.password_hash)
+        or not password_verified
     ):
         raise _authentication_error("Invalid email or password")
+
+    # A valid password releases only its own reservation; unrelated concurrent
+    # failures in the same bucket are preserved.
+    await _release_login_pair_reservation(reservation)
 
     if _requires_email_verification(user):
         raise _email_verification_required_error()
