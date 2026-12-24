@@ -62,6 +62,13 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 def _request_ip(request: Request) -> str | None:
+    """Return the server-resolved peer address, never a client-supplied one.
+
+    Forwarding headers such as X-Forwarded-For, X-Real-IP and Forwarded are
+    deliberately never read here: the login limiter must key on the address
+    the server itself resolved. Whether that address is the real client
+    depends on the deployment's proxy trust configuration.
+    """
     if request.client is None:
         return None
 
