@@ -2,7 +2,7 @@ from base64 import b64decode
 from binascii import Error as BinasciiError
 from collections.abc import Sequence
 from functools import lru_cache
-from ipaddress import ip_address
+from ipaddress import IPv4Address, IPv6Address, ip_address
 import re
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
@@ -132,6 +132,16 @@ _PLACEHOLDER_PHRASES = (
 _DEVELOPMENT_HOST_SUFFIXES = (".local", ".localhost", ".internal", ".test")
 _HOSTNAME_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HOSTNAME_PATTERN = re.compile(rf"{_HOSTNAME_LABEL}(?:\.{_HOSTNAME_LABEL})+")
+
+# Characters that can appear in a DNS name, a Docker service name or an IP
+# literal. Anything else, including whitespace and control characters, makes a
+# hostname malformed.
+_HOSTNAME_ALLOWED_CHARACTERS = frozenset(
+    "abcdefghijklmnopqrstuvwxyz"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "0123456789"
+    "-_.:%"
+)
 
 
 class ConfigurationValidationError(RuntimeError):
@@ -274,6 +284,12 @@ class Settings(BaseSettings):
     @field_validator("public_web_base_url")
     @classmethod
     def validate_public_web_base_url(cls, value: str) -> str:
+        # urlsplit() silently removes tabs, newlines and leading control
+        # characters, so malformed input is rejected before it is parsed.
+        if _has_forbidden_url_characters(value):
+            raise ValueError(
+                "PUBLIC_WEB_BASE_URL must not contain whitespace or control characters",
+            )
         parsed = _split_url(value.strip())
         if (
             parsed is None
@@ -343,6 +359,11 @@ class Settings(BaseSettings):
     @field_validator("api_event_image_public_base_url")
     @classmethod
     def validate_event_image_public_base_url(cls, value: str) -> str:
+        if _has_forbidden_url_characters(value):
+            raise ValueError(
+                "API_EVENT_IMAGE_PUBLIC_BASE_URL must not contain whitespace "
+                "or control characters",
+            )
         normalized = value.strip()
         if not normalized:
             return ""
@@ -469,21 +490,77 @@ def _url_port_problem(parsed: SplitResult) -> str | None:
     return None
 
 
+def _normalized_hostname(hostname: str) -> str:
+    """Lowercase a hostname and drop a single trailing DNS root dot."""
+    host = hostname.strip().lower()
+    if host.endswith("."):
+        host = host[:-1]
+    return host
+
+
+def _hostname_address(hostname: str) -> IPv4Address | IPv6Address | None:
+    try:
+        return ip_address(hostname)
+    except ValueError:
+        return None
+
+
+def _is_public_address(address: IPv4Address | IPv6Address) -> bool:
+    """True only for globally routable unicast addresses."""
+    return (
+        address.is_global
+        and not address.is_multicast
+        and not address.is_unspecified
+        and not address.is_loopback
+        and not address.is_private
+        and not address.is_link_local
+        and not address.is_reserved
+    )
+
+
+def _has_forbidden_url_characters(value: str) -> bool:
+    """True when raw URL text contains whitespace or control characters.
+
+    urlsplit() silently removes tabs, newlines and leading control characters,
+    so malformed input must be rejected before parsing instead of being
+    normalized into a valid URL.
+    """
+    for character in value:
+        code = ord(character)
+        if code < 0x21 or 0x7F <= code <= 0x9F or character.isspace():
+            return True
+    return False
+
+
+def _malformed_hostname(hostname: str) -> bool:
+    """True when a hostname cannot be a DNS name, service name or IP literal."""
+    host = hostname.strip()
+    if not host or len(host) > 253:
+        return True
+    if any(character not in _HOSTNAME_ALLOWED_CHARACTERS for character in host):
+        return True
+    if ":" in host and _hostname_address(host) is None:
+        return True
+    labels = host[:-1].split(".") if host.endswith(".") else host.split(".")
+    return any(not label for label in labels)
+
+
 def _is_loopback_hostname(hostname: str) -> bool:
-    host = hostname.lower()
+    host = _normalized_hostname(hostname)
     if host == "localhost" or host.endswith(".localhost"):
         return True
-    try:
-        address = ip_address(host)
-    except ValueError:
+    address = _hostname_address(host)
+    if address is None:
         return False
     return address.is_loopback or address.is_unspecified
 
 
 def _is_development_hostname(hostname: str) -> bool:
-    host = hostname.strip().lower()
-    if _is_loopback_hostname(host):
-        return True
+    host = _normalized_hostname(hostname)
+    address = _hostname_address(host)
+    if address is not None:
+        # IP addresses are classified before the DNS hostname rules.
+        return address.is_loopback or address.is_unspecified
     return "." not in host or host.endswith(_DEVELOPMENT_HOST_SUFFIXES)
 
 
@@ -531,9 +608,11 @@ def _secret_problem(name: str, value: str, *, configured: bool) -> str | None:
 
 
 def _database_problem(db_dsn: str, *, configured: bool) -> str | None:
-    dsn = db_dsn.strip()
     if not configured:
         return "DATABASE_URL must be set explicitly in production"
+    if _has_forbidden_url_characters(db_dsn):
+        return "DATABASE_URL must not contain whitespace or control characters"
+    dsn = db_dsn.strip()
     if not dsn:
         return "DATABASE_URL must be set"
     if dsn == _LOCAL_DB_DSN:
@@ -551,6 +630,8 @@ def _database_problem(db_dsn: str, *, configured: bool) -> str | None:
             "DATABASE_URL must be an absolute postgresql+asyncpg URL "
             "with a host and database name"
         )
+    if _malformed_hostname(parsed.hostname):
+        return "DATABASE_URL must not contain a malformed hostname"
     port_reason = _url_port_problem(parsed)
     if port_reason is not None:
         return f"DATABASE_URL {port_reason}"
@@ -591,13 +672,9 @@ def _cors_origin_problem(origin: str) -> str | None:
     if port == 443:
         return "must not include the default HTTPS port"
 
-    address = None
-    try:
-        address = ip_address(hostname)
-    except ValueError:
-        pass
+    address = _hostname_address(hostname)
     if address is not None:
-        if not address.is_global or address.is_multicast:
+        if not _is_public_address(address):
             return "must not use a loopback, private, or non-public address"
         canonical_host = f"[{hostname}]" if address.version == 6 else hostname
     else:
@@ -634,12 +711,16 @@ def _cors_problems(value: str) -> list[str]:
 
 
 def _public_url_problem(name: str, value: str) -> str | None:
+    if _has_forbidden_url_characters(value):
+        return f"{name} must not contain whitespace or control characters"
     candidate = value.strip()
     if not candidate:
         return f"{name} must be set"
     parsed = _split_url(candidate)
     if parsed is None or parsed.scheme != "https" or parsed.hostname is None:
         return f"{name} must be an absolute HTTPS URL in production"
+    if _malformed_hostname(parsed.hostname):
+        return f"{name} must not contain a malformed hostname"
     if parsed.username is not None or parsed.password is not None:
         return f"{name} must not contain credentials"
     if parsed.query or parsed.fragment:
@@ -653,6 +734,8 @@ def _public_url_problem(name: str, value: str) -> str | None:
 
 
 def _https_endpoint_problem(name: str, value: str) -> str | None:
+    if _has_forbidden_url_characters(value):
+        return f"{name} must not contain whitespace or control characters"
     candidate = value.strip()
     if not candidate:
         return f"{name} must be configured"
@@ -661,6 +744,8 @@ def _https_endpoint_problem(name: str, value: str) -> str | None:
     parsed = _split_url(candidate)
     if parsed is None or parsed.scheme != "https" or parsed.hostname is None:
         return f"{name} must be an absolute HTTPS URL in production"
+    if _malformed_hostname(parsed.hostname):
+        return f"{name} must not contain a malformed hostname"
     if parsed.username is not None or parsed.password is not None:
         return f"{name} must not contain credentials"
     if parsed.query or parsed.fragment:
@@ -681,15 +766,15 @@ def _event_image_public_url_problem(name: str, value: str) -> str | None:
     parsed = _split_url(value.strip())
     if parsed is None or parsed.hostname is None:
         return f"{name} must be an absolute HTTPS URL in production"
-    hostname = parsed.hostname
+    hostname = _normalized_hostname(parsed.hostname)
+    address = _hostname_address(hostname)
+    if address is not None:
+        # IP addresses are classified before the DNS hostname rules.
+        if not _is_public_address(address):
+            return f"{name} must not use a non-public IP address in production"
+        return None
     if _is_development_hostname(hostname):
         return f"{name} must not use an internal or development host in production"
-    try:
-        address = ip_address(hostname)
-    except ValueError:
-        return None
-    if not address.is_global:
-        return f"{name} must not use a private or internal address in production"
     return None
 
 
@@ -950,14 +1035,15 @@ _SAFE_ERROR_TYPE_REASONS: dict[str, str] = {
 }
 _SAFE_FIELD_REASONS: dict[str, str] = {
     "public_web_base_url": (
-        "must be an absolute HTTP(S) URL without credentials, query, fragment "
-        "or an invalid port"
+        "must be an absolute HTTP(S) URL without credentials, query, fragment, "
+        "whitespace, control characters or an invalid port"
     ),
     "api_web_participant_session_cookie_domain": "must be a valid cookie domain",
     "api_object_storage_event_images_bucket": "must be a valid S3 bucket name",
     "api_event_image_public_base_url": (
         "must be an absolute HTTP(S) URL without credentials, query, fragment, "
-        "dot segments, internal hosts or an invalid port"
+        "dot segments, internal hosts, whitespace, control characters or an "
+        "invalid port"
     ),
 }
 _DEFAULT_SAFE_REASON = "is invalid"

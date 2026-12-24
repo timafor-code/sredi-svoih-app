@@ -384,8 +384,10 @@ Database and legacy compatibility:
 
 - `DATABASE_URL` is unset, empty, equal to the built-in local development DSN,
   a placeholder, not a `postgresql+asyncpg` URL with a host and database name,
-  has a malformed, non-numeric, empty, zero or out-of-range port, or targets a
-  loopback host.
+  has a malformed, non-numeric, empty, zero or out-of-range port, contains
+  whitespace, control characters or a malformed hostname, or targets a loopback
+  host (including `localhost` and `.localhost` names with a trailing DNS root
+  dot).
 - `MIGRATION_ACCEPT_SUPABASE_JWT` is enabled.
 
 CORS and public URLs:
@@ -398,7 +400,9 @@ CORS and public URLs:
   `.test` host.
 - `PUBLIC_WEB_BASE_URL` or `API_PUBLIC_APP_BASE_URL` is not an absolute HTTPS
   URL, contains credentials, a query or a fragment, has a malformed,
-  non-numeric, empty, zero or out-of-range port, or targets a loopback host.
+  non-numeric, empty, zero or out-of-range port, contains whitespace, control
+  characters or a malformed hostname, or targets a loopback host (including
+  `localhost` and `.localhost` names with a trailing DNS root dot).
 
 The documented `.invalid` bootstrap origins and public URLs
 (`https://admin.example.invalid`, `https://public-web.example.invalid`,
@@ -417,12 +421,14 @@ Enabled integrations:
   `API_EMAIL_SMTP_STARTTLS=false`.
 - `API_OBJECT_STORAGE_ENABLED=true` without HTTPS
   `API_OBJECT_STORAGE_ENDPOINT_URL` and
-  `API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL` with valid ports; without region,
-  bucket, event-image bucket, access key id, secret access key or
-  `API_EVENT_IMAGE_PUBLIC_BASE_URL`; with an `API_EVENT_IMAGE_PUBLIC_BASE_URL`
-  that uses HTTP, a loopback host, a private or internal address, or a
+  `API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL` with valid ports and well-formed
+  hostnames; without region, bucket, event-image bucket, access key id,
+  secret access key or `API_EVENT_IMAGE_PUBLIC_BASE_URL`; with an
+  `API_EVENT_IMAGE_PUBLIC_BASE_URL` that uses HTTP, a loopback host, a
   development host (single-label, `.local`, `.localhost`, `.internal` or
-  `.test`); or with placeholder or committed local values.
+  `.test`) or a non-public IP address (multicast, unspecified, loopback,
+  private, link-local or reserved); or with placeholder or committed local
+  values.
 - `API_PRIVACY_ERASURE_WORKER_ENABLED=true` without object storage or email
   enabled; without `API_PRIVACY_ERASURE_NOTIFICATION_KEY_B64` (valid base64 for
   exactly 32 bytes), `API_PRIVACY_ERASURE_NOTIFICATION_KEY_ID` or an explicit

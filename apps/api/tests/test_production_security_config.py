@@ -860,6 +860,333 @@ class ProductionConfigurationValidationTests(unittest.TestCase):
             with self.subTest(case=label):
                 self.assertRefusedSanitized(setting, **overrides)
 
+    def test_loopback_hostnames_with_and_without_trailing_dot_are_rejected(self) -> None:
+        storage = _VALID_OBJECT_STORAGE_ENV
+        for label, host in (
+            ("localhost", "localhost"),
+            ("localhost with root dot", "localhost."),
+            ("localhost subdomain", "app.localhost"),
+            ("localhost subdomain with root dot", "app.localhost."),
+        ):
+            with self.subTest(case=label):
+                self.assertRejected(
+                    "DATABASE_URL",
+                    DATABASE_URL=(
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_DB_PASSWORD}@{host}:5432/sredi_api"
+                    ),
+                )
+                self.assertRejected(
+                    "PUBLIC_WEB_BASE_URL",
+                    PUBLIC_WEB_BASE_URL=f"https://{host}",
+                )
+                self.assertRejected(
+                    "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+                    **{
+                        **storage,
+                        "API_EVENT_IMAGE_PUBLIC_BASE_URL": f"https://{host}/event-images",
+                    },
+                )
+
+    def test_valid_production_docker_postgresql_hostnames_are_accepted(self) -> None:
+        for label, host in (
+            ("compose service", "api_postgres"),
+            ("underscored service", "sredi_svoih_api_postgres"),
+            ("hyphenated service", "api-postgres"),
+            ("root dot", "api_postgres."),
+        ):
+            with self.subTest(case=label):
+                settings = load_production_settings(
+                    DATABASE_URL=(
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_DB_PASSWORD}@{host}:5432/sredi_api"
+                    ),
+                )
+                self.assertTrue(settings.is_production)
+
+    def test_malformed_hostnames_are_rejected_in_production_urls(self) -> None:
+        storage = _VALID_OBJECT_STORAGE_ENV
+        push = _VALID_PUSH_ENV
+        for label, setting, overrides in (
+            (
+                "database host with space",
+                "DATABASE_URL",
+                {
+                    "DATABASE_URL": (
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_URL_PASSWORD}@api postgres:5432/sredi_api"
+                    ),
+                },
+            ),
+            (
+                "database host with tab",
+                "DATABASE_URL",
+                {
+                    "DATABASE_URL": (
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_URL_PASSWORD}@api\tpostgres:5432/sredi_api"
+                    ),
+                },
+            ),
+            (
+                "database host with control character",
+                "DATABASE_URL",
+                {
+                    "DATABASE_URL": (
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_URL_PASSWORD}@api\x01postgres:5432/sredi_api"
+                    ),
+                },
+            ),
+            (
+                "database host with empty label",
+                "DATABASE_URL",
+                {
+                    "DATABASE_URL": (
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_DB_PASSWORD}@api..postgres:5432/sredi_api"
+                    ),
+                },
+            ),
+            (
+                "database host with double root dot",
+                "DATABASE_URL",
+                {
+                    "DATABASE_URL": (
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_DB_PASSWORD}@api_postgres..:5432/sredi_api"
+                    ),
+                },
+            ),
+            (
+                "storage endpoint with space",
+                "API_OBJECT_STORAGE_ENDPOINT_URL",
+                {
+                    **storage,
+                    "API_OBJECT_STORAGE_ENDPOINT_URL": "https://s3 .sredisvoihapp.ru",
+                },
+            ),
+            (
+                "storage endpoint with newline",
+                "API_OBJECT_STORAGE_ENDPOINT_URL",
+                {
+                    **storage,
+                    "API_OBJECT_STORAGE_ENDPOINT_URL": "https://s3.sredisvoihapp.ru\n",
+                },
+            ),
+            (
+                "storage endpoint with empty label",
+                "API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL",
+                {
+                    **storage,
+                    "API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL": "https://cdn..sredisvoihapp.ru",
+                },
+            ),
+            (
+                "push send url with control character",
+                "API_EXPO_PUSH_SEND_URL",
+                {
+                    **push,
+                    "API_EXPO_PUSH_SEND_URL": "https://exp.host\x7f/--/api/v2/push/send",
+                },
+            ),
+            (
+                "public app url with space",
+                "API_PUBLIC_APP_BASE_URL",
+                {"API_PUBLIC_APP_BASE_URL": "https://public app.example.invalid"},
+            ),
+            (
+                "event image url with empty label",
+                "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+                {
+                    **storage,
+                    "API_EVENT_IMAGE_PUBLIC_BASE_URL": (
+                        "https://cdn..sredisvoihapp.ru/event-images"
+                    ),
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertRejected(setting, **overrides)
+
+    def test_malformed_public_urls_are_not_silently_normalized(self) -> None:
+        storage = _VALID_OBJECT_STORAGE_ENV
+        for label, setting, overrides in (
+            (
+                "public web url with tab",
+                "PUBLIC_WEB_BASE_URL",
+                {"PUBLIC_WEB_BASE_URL": "https://public-web\t.example.invalid"},
+            ),
+            (
+                "public web url with newline",
+                "PUBLIC_WEB_BASE_URL",
+                {"PUBLIC_WEB_BASE_URL": "https://public-web.example.invalid\n"},
+            ),
+            (
+                "event image url with newline",
+                "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+                {
+                    **storage,
+                    "API_EVENT_IMAGE_PUBLIC_BASE_URL": (
+                        "https://cdn.sredisvoihapp.ru\n/event-images"
+                    ),
+                },
+            ),
+            (
+                "event image url with space",
+                "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+                {
+                    **storage,
+                    "API_EVENT_IMAGE_PUBLIC_BASE_URL": (
+                        "https://cdn .sredisvoihapp.ru/event-images"
+                    ),
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertRefusedSanitized(setting, **overrides)
+
+    def test_non_public_ip_addresses_are_rejected_in_public_event_image_urls(
+        self,
+    ) -> None:
+        storage = _VALID_OBJECT_STORAGE_ENV
+        for label, value in (
+            ("ipv4 multicast", "https://224.0.0.1/event-images"),
+            ("ipv4 multicast range", "https://239.255.255.250/event-images"),
+            ("ipv6 multicast", "https://[ff02::1]/event-images"),
+            ("ipv4 unspecified", "https://0.0.0.0/event-images"),
+            ("ipv6 unspecified", "https://[::]/event-images"),
+            ("ipv4 private", "https://10.0.0.5/event-images"),
+            ("ipv4 link local", "https://169.254.1.1/event-images"),
+            ("ipv6 link local", "https://[fe80::1]/event-images"),
+            ("ipv4 reserved", "https://240.0.0.1/event-images"),
+            ("ipv6 documentation", "https://[2001:db8::1]/event-images"),
+            ("ipv4 loopback", "https://127.0.0.1/event-images"),
+            ("ipv6 loopback", "https://[::1]/event-images"),
+        ):
+            with self.subTest(case=label):
+                self.assertRefusedSanitized(
+                    "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+                    **{**storage, "API_EVENT_IMAGE_PUBLIC_BASE_URL": value},
+                )
+
+        # Multicast addresses report is_global in the standard library, so the
+        # production rule must reject them explicitly.
+        self.assertRejected(
+            "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+            **{
+                **storage,
+                "API_EVENT_IMAGE_PUBLIC_BASE_URL": "https://224.0.0.1/event-images",
+            },
+        )
+        self.assertRejected(
+            "API_CORS_ALLOWED_ORIGINS",
+            API_CORS_ALLOWED_ORIGINS="https://224.0.0.1",
+        )
+
+    def test_valid_public_ipv4_and_ipv6_urls_are_accepted(self) -> None:
+        storage = _VALID_OBJECT_STORAGE_ENV
+        for label, value in (
+            ("public ipv4", "https://93.184.216.34/event-images"),
+            ("public ipv6", "https://[2606:4700:4700::1111]/event-images"),
+            ("public ipv6 google", "https://[2a00:1450:4001:80f::200e]/event-images"),
+        ):
+            with self.subTest(case=label):
+                settings = load_production_settings(
+                    **{**storage, "API_EVENT_IMAGE_PUBLIC_BASE_URL": value},
+                )
+                self.assertTrue(settings.is_production)
+
+        settings = load_production_settings(
+            API_CORS_ALLOWED_ORIGINS=(
+                "https://93.184.216.34,https://[2606:4700:4700::1111]"
+            ),
+            PUBLIC_WEB_BASE_URL="https://[2606:4700:4700::1111]",
+            API_PUBLIC_APP_BASE_URL="https://93.184.216.34",
+        )
+        self.assertEqual(
+            settings.cors_allowed_origins,
+            ["https://93.184.216.34", "https://[2606:4700:4700::1111]"],
+        )
+
+    def test_hostname_rejections_never_expose_configuration_values(self) -> None:
+        storage = _VALID_OBJECT_STORAGE_ENV
+        for label, setting, overrides in (
+            (
+                "database host with tab",
+                "DATABASE_URL",
+                {
+                    "DATABASE_URL": (
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_URL_PASSWORD}@api\tpostgres:5432/sredi_api"
+                    ),
+                },
+            ),
+            (
+                "storage endpoint with space",
+                "API_OBJECT_STORAGE_ENDPOINT_URL",
+                {
+                    **storage,
+                    "API_OBJECT_STORAGE_ENDPOINT_URL": (
+                        f"https://user:{_SYNTHETIC_URL_PASSWORD}@s3 .sredisvoihapp.ru"
+                    ),
+                },
+            ),
+            (
+                "event image url with newline",
+                "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+                {
+                    **storage,
+                    "API_EVENT_IMAGE_PUBLIC_BASE_URL": (
+                        f"https://{_SYNTHETIC_URL_TOKEN}.sredisvoihapp.ru\n/event-images"
+                    ),
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                env = synthetic_production_environment(**overrides)
+                with self.assertRaises(ConfigurationValidationError) as caught:
+                    _load_settings_sanitized(env)
+                error = caught.exception
+                rendered = "".join(traceback.format_exception(error))
+                self.assertIn(setting, str(error))
+                self.assertEqual(_leaked_values(str(error), env), [])
+                self.assertEqual(_leaked_values(rendered, env), [])
+
+    def test_local_and_test_hostname_behavior_is_preserved(self) -> None:
+        local = _load_environment(
+            {
+                "APP_ENV": "local",
+                "DATABASE_URL": _LOCAL_DB_DSN,
+                "PUBLIC_WEB_BASE_URL": "http://localhost:5174",
+                "API_PUBLIC_APP_BASE_URL": "http://localhost:8081",
+                "API_EVENT_IMAGE_PUBLIC_BASE_URL": "http://127.0.0.1:59000/event-images",
+            },
+        )
+        self.assertFalse(local.is_production)
+        self.assertFalse(local.web_participant_session_cookie_secure)
+
+        test_settings = _load_environment(
+            {
+                "APP_ENV": "test",
+                "DATABASE_URL": (
+                    "postgresql+asyncpg://sredi_api_test:sredi_api_test"
+                    "@api_test_postgres:5432/sredi_api_test"
+                ),
+            },
+        )
+        self.assertFalse(test_settings.is_production)
+
+        # The malformed-hostname rules are production-scoped, so local settings
+        # keep their existing behaviour for hostnames production rejects.
+        lenient = _load_environment(
+            {
+                "APP_ENV": "local",
+                "API_EVENT_IMAGE_PUBLIC_BASE_URL": "https://cdn..example.ru/event-images",
+            },
+        )
+        self.assertFalse(lenient.is_production)
+
     def test_custom_validation_errors_are_secret_free(self) -> None:
         for label, overrides in (
             ("weak signing secret", {"API_JWT_SECRET": "a" * 48}),
