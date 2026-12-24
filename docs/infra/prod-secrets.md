@@ -29,6 +29,10 @@ Optional service state such as email, object storage, push, and privacy workers
 is managed separately. This bootstrap checklist is not the source of truth for
 whether those services are currently enabled.
 
+Section 12 describes the fail-closed production configuration validation that
+applies to every production start. It does not require recreating either env
+file or rotating any credential.
+
 ## Non-negotiable secret boundary
 
 Real production values live only in these owner-managed server files:
@@ -174,6 +178,10 @@ The placeholder object-storage region is inert while
 `API_OBJECT_STORAGE_ENABLED=false`; replace it with the provider's real region
 when S3 is approved.
 
+The `.invalid` origins and public URLs above remain accepted by the startup
+validation in section 12: they are deliberately inert bootstrap placeholders
+that authorize no real browser origin. They are not public cutover values.
+
 After both files have been written, remove the secrets from the interactive
 shell variables:
 
@@ -316,18 +324,192 @@ Stop the deployment before starting PostgreSQL if any of these are true:
 - PostgreSQL gains a host/public port mapping;
 - the checked-out commit is not the intended approved production commit;
 - TLS/renewal validation is not complete;
-- an optional dependency is required but has not been reviewed/configured.
+- an optional dependency is required but has not been reviewed/configured;
+- the fail-closed configuration validation in section 12 rejects the current
+  owner-managed env file;
+- the owner-only validation command in section 12 was not run against the
+  exact release being deployed.
+
+## 12. Fail-closed production configuration validation
+
+`apps/api/app/core/config.py` validates the complete settings contract when
+`APP_ENV=production` (matched case-insensitively after trimming). Validation
+runs while settings are constructed, so the FastAPI application, Alembic and
+the privacy-erasure worker all refuse to start before serving a request,
+opening a database connection or running a migration. The shared API service
+in `infra/docker-compose.prod.yml` additionally forces `APP_ENV=production`
+for the backend, migration and privacy-erasure services; Compose gives that
+mapping precedence over the owner-managed env file, so the production topology
+cannot fall back to local development mode.
+
+Local, test and other non-production environments are not subject to these
+rules and keep their existing behavior.
+
+Validation errors name only the offending settings and a safe reason. They
+never contain secret values, passwords, tokens, connection strings or other
+configuration values, including in tracebacks and logs; framework-generated
+validation errors are reduced to setting name, reason and error type.
+
+### Required production configuration
+
+- `APP_ENV=production`, enforced by the production Compose file.
+- `DATABASE_URL`: an explicit `postgresql+asyncpg` URL with a host and
+  database name that points to the private database.
+- `API_JWT_SECRET` and `API_TOKEN_HASH_SECRET`: independently generated
+  secrets of at least 32 random bytes each. The length and variety checks are
+  a minimum hygiene gate; they do not prove that a value is random.
+- `API_CORS_ALLOWED_ORIGINS`: a non-empty comma-separated allowlist of exact
+  HTTPS origins (`scheme://host[:port]`).
+- `PUBLIC_WEB_BASE_URL` and `API_PUBLIC_APP_BASE_URL`: absolute HTTPS URLs.
+  The participant-session cookie contract is unchanged: the secure flag is
+  still derived from `PUBLIC_WEB_BASE_URL` and is always secure in production.
+- `MIGRATION_ACCEPT_SUPABASE_JWT=false`.
+- Every enabled integration must satisfy its existing contract. Disabled
+  integrations require no credentials.
+
+### Explicit rejection conditions
+
+Signing and hashing secrets:
+
+- `API_JWT_SECRET` or `API_TOKEN_HASH_SECRET` is unset, empty, shorter than 32
+  bytes, equal to a built-in development default or other committed
+  local/example value, an example placeholder, a known weak value, or a
+  repeated or low-variety value.
+- `API_JWT_SECRET` and `API_TOKEN_HASH_SECRET` are identical.
+
+Database and legacy compatibility:
+
+- `DATABASE_URL` is unset, empty, equal to the built-in local development DSN,
+  a placeholder, not a `postgresql+asyncpg` URL with a host and database name,
+  or targets a loopback host.
+- `MIGRATION_ACCEPT_SUPABASE_JWT` is enabled.
+
+CORS and public URLs:
+
+- `API_CORS_ALLOWED_ORIGINS` is empty, contains an empty entry, or contains a
+  wildcard, an HTTP origin, a malformed origin, an origin with credentials, a
+  path (including a trailing slash), a query, a fragment, the default HTTPS
+  port, a non-lowercase host, a loopback, private or non-public address,
+  localhost, a single-label host, or a `.local`, `.localhost`, `.internal` or
+  `.test` host.
+- `PUBLIC_WEB_BASE_URL` or `API_PUBLIC_APP_BASE_URL` is not an absolute HTTPS
+  URL, contains credentials, a query or a fragment, or targets a loopback host.
+
+The documented `.invalid` bootstrap origins and public URLs
+(`https://admin.example.invalid`, `https://public-web.example.invalid`,
+`https://public-app.example.invalid`) remain valid. They are deliberately
+inert placeholders that authorize no real browser origin; they are not public
+cutover values and are replaced only through the reviewed CORS/public-URL
+cutover.
+
+Enabled integrations:
+
+- `API_EMAIL_ENABLED=true` without `API_EMAIL_SMTP_HOST` or
+  `API_EMAIL_FROM_ADDRESS`; with a placeholder or development SMTP host
+  (loopback, single-label such as `api_mailpit`, or a `.local`, `.localhost`,
+  `.internal` or `.test` suffix); with the built-in placeholder sender; with
+  only one of SMTP username and password; or with
+  `API_EMAIL_SMTP_STARTTLS=false`.
+- `API_OBJECT_STORAGE_ENABLED=true` without HTTPS
+  `API_OBJECT_STORAGE_ENDPOINT_URL` and
+  `API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL`; without region, bucket, event-image
+  bucket, access key id, secret access key or
+  `API_EVENT_IMAGE_PUBLIC_BASE_URL`; or with placeholder or committed local
+  values.
+- `API_PRIVACY_ERASURE_WORKER_ENABLED=true` without object storage or email
+  enabled; without `API_PRIVACY_ERASURE_NOTIFICATION_KEY_B64` (valid base64 for
+  exactly 32 bytes), `API_PRIVACY_ERASURE_NOTIFICATION_KEY_ID` or an explicit
+  `API_PRIVACY_ERASURE_NOTIFICATION_DELIVERY_WINDOW_HOURS`; with the committed
+  local notification key; or with an invalid
+  `API_PRIVACY_ERASURE_REGISTER_PREFIX`. The conditional financial-retention
+  duration stays a runtime fail-closed gate and is not a startup requirement.
+- `API_PUSH_ENABLED=true` without `API_PUSH_PRODUCTION_SIGNOFF=true`, with a
+  non-HTTPS Expo send or receipts URL, or with a placeholder access token. The
+  existing runtime sign-off gate in `push_sending_allowed` is unchanged.
+
+### Safe validation commands (owner-only)
+
+Run on the production host after the intended release is checked out. Neither
+command prints configuration values.
+
+```bash
+cd /opt/sredi-svoih-app
+sudo docker compose \
+  --env-file infra/env/.env.compose.production \
+  -f infra/docker-compose.prod.yml \
+  config --quiet
+
+sudo docker compose \
+  --env-file infra/env/.env.compose.production \
+  -f infra/docker-compose.prod.yml \
+  run --rm --no-deps api_backend \
+  python -c "from app.core.config import get_settings; get_settings(); print('production configuration OK')"
+```
+
+The first command renders nothing and only validates the Compose file. The
+second loads the owner-managed API env file inside the approved image and
+prints either `production configuration OK` or the sanitized list of offending
+setting names. `--no-deps` keeps PostgreSQL stopped, `run` publishes no port,
+and no database connection is opened.
+
+### Owner-only pre-deployment validation
+
+- [ ] The intended immutable release is checked out and recorded.
+- [ ] Both owner-managed env files remain ignored, mode `0600`, and unchanged
+      unless a reviewed change is part of this release.
+- [ ] `docker compose ... config --quiet` succeeds without output.
+- [ ] The configuration validation command above reports
+      `production configuration OK` for that exact release.
+- [ ] Every enabled optional integration has its reviewed configuration;
+      disabled integrations stay disabled.
+- [ ] The `.invalid` bootstrap origins are still in place, or a reviewed
+      CORS/public-URL cutover is part of this release.
+
+### Release stop conditions
+
+Stop the release if any of these are true:
+
+- the configuration validation command reports any offending setting;
+- validation was not run against the exact release being deployed;
+- passing validation would require weakening validation, changing an
+  enablement flag, recreating an env file or rotating a credential merely to
+  satisfy the check;
+- a real secret, password, token or connection string appears in any output,
+  diff, log or report;
+- the deployed configuration differs from the validated configuration.
+
+### Recovery if configuration validation fails
+
+1. Read the reported setting names. They are safe to share; the values are
+   not.
+2. Correct only the offending settings in the owner-managed env file
+   (`infra/env/.env.api.production`, mode `0600`) without printing it. Do not
+   recreate the file or change unrelated values.
+3. Re-run the validation command until it reports
+   `production configuration OK`, then continue the normal deployment order.
+4. If a secret is genuinely weak, a placeholder, too short or reused between
+   the two secrets, rotation is a separate reviewed owner operation with its
+   own consequences: a new `API_JWT_SECRET` invalidates issued access tokens,
+   and a new `API_TOKEN_HASH_SECRET` invalidates hashed auth tokens, invite
+   codes and derived session hashes and changes the erasure-register key
+   fingerprint. Follow the rotation/incident procedure instead of working
+   around validation.
+5. Validation never modifies data, schema, credentials or PostgreSQL roles. If
+   a service must be stopped after a failed start, use the normal owner-run
+   service commands.
 
 ## Manual smoke
 
 Not run by the agent. Manual production verification is performed by the
 project owner.
 
-For this documentation-only PR, the owner verifies after merge that:
+After merging changes to this runbook, the owner verifies that:
 
 - both production secret paths are ignored;
 - generated files use mode `0600`;
 - quiet Compose validation succeeds without rendering secrets;
+- the fail-closed configuration validation in section 12 passes for the
+  deployed configuration;
 - optional services remain disabled;
 - no PostgreSQL or FastAPI service is started until the next explicit
   deployment step.

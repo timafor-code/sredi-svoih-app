@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.router import api_router
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_production_configuration
 from app.core.errors import (
     http_exception_handler,
     request_validation_exception_handler,
@@ -20,6 +20,9 @@ _CORS_ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    # Fail closed before serving: settings patched or copied after construction
+    # must not bypass the production configuration contract.
+    validate_production_configuration(settings)
     configure_logging(settings.log_level)
 
     application = FastAPI(

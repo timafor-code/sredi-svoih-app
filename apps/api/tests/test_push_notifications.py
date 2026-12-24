@@ -39,6 +39,7 @@ from app.services.expo_push import (
 )
 from app.workers import push_notifications as push_worker_module
 from app.workers.push_notifications import PushNotificationWorker
+from tests.test_production_security_config import load_production_settings
 
 
 def _now() -> datetime:
@@ -678,11 +679,14 @@ class PushNotificationPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(disabled_client.calls, 0)
 
         production_client = NoNetworkExpoClient()
+        # Startup now refuses an unsigned production push configuration, so the
+        # runtime sign-off gate is exercised with post-construction overrides.
         production_worker = PushNotificationWorker(
-            settings=Settings(
-                app_env="production",
-                api_push_enabled=True,
-                api_push_production_signoff=False,
+            settings=load_production_settings().model_copy(
+                update={
+                    "api_push_enabled": True,
+                    "api_push_production_signoff": False,
+                },
             ),
             expo_client=production_client,
         )
