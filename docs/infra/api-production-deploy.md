@@ -103,6 +103,11 @@ owner explicitly targets `api_migrate`. The privacy-erasure worker is behind
 the `privacy-erasure` profile and remains disabled in the committed production
 environment example. No push worker, MinIO, or Mailpit service is included.
 
+The shared `x-api-service` anchor also sets `APP_ENV: production` for
+`api_backend`, `api_migrate` and `api_privacy_erasure_worker`. Compose gives
+that mapping precedence over the owner-managed env file, so the production
+topology cannot fall back to local development mode.
+
 Host-level Nginx and TLS templates are checked in under `infra/nginx/`. Nginx
 remains intentionally outside `infra/docker-compose.prod.yml`; do not add an
 Nginx container. Compose does not provision production object storage: the API
@@ -395,21 +400,133 @@ every deployment and commit.
 
 | Group | Exact setting names | Production rule |
 | --- | --- | --- |
-| Release identity | `APP_NAME`, `APP_ENV`, `API_VERSION`, `GIT_SHA`, `LOG_LEVEL` | `APP_ENV=production` is an **Owner decision**. Set version and optional SHA to the immutable release. Logging must not reveal request data. |
-| Database | `DATABASE_URL` (or alias `API_DB_DSN`) | **Secret**, backend-only async SQLAlchemy connection string to private PostgreSQL. Never place it in Expo, Vite, `apps/admin`, `app`, `src`, static files, or logs. Local Compose `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` configure only its local DB container; they are not client settings. |
-| API tokens | `API_JWT_SECRET`, `API_ACCESS_TOKEN_TTL_MINUTES`, `API_REFRESH_TOKEN_TTL_DAYS`, `API_TOKEN_HASH_SECRET`, `API_JWT_ISSUER`, `API_JWT_AUDIENCE` | JWT and token-hash material are distinct **Secrets**. TTL and issuer/audience choices are owner decisions tested in staging. |
-| Legacy migration compatibility | `MIGRATION_ACCEPT_SUPABASE_JWT`, `SUPABASE_JWT_SECRET`, `SUPABASE_JWT_ISSUER`, `SUPABASE_JWT_AUDIENCE` | Keep `MIGRATION_ACCEPT_SUPABASE_JWT=false` in production. This disabled migration-only path is not a production runtime dependency; do not provision its signing key. |
-| Auth email | `API_AUTH_CODE_TTL_MINUTES`, `API_EMAIL_ENABLED`, `API_EMAIL_FROM_ADDRESS`, `API_EMAIL_FROM_NAME`, `API_EMAIL_SMTP_HOST`, `API_EMAIL_SMTP_PORT`, `API_EMAIL_SMTP_USERNAME`, `API_EMAIL_SMTP_PASSWORD`, `API_EMAIL_SMTP_STARTTLS`, `API_AUTH_EMAIL_RATE_LIMIT_WINDOW_SECONDS`, `API_AUTH_EMAIL_RATE_LIMIT_MAX_ATTEMPTS`, `API_PUBLIC_APP_BASE_URL` | SMTP username/password are **Secrets**. Other values are owner decisions. Leave email disabled until a reviewed delivery path works. |
-| Browser CORS | `API_CORS_ALLOWED_ORIGINS` | **Owner decision**, comma-separated exact browser origins. Do not use a wildcard for credentialed traffic. |
-| Object storage | `API_OBJECT_STORAGE_ENABLED`, `API_OBJECT_STORAGE_ENDPOINT_URL`, `API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL`, `API_OBJECT_STORAGE_REGION`, `API_OBJECT_STORAGE_BUCKET`, `API_OBJECT_STORAGE_ACCESS_KEY_ID`, `API_OBJECT_STORAGE_SECRET_ACCESS_KEY`, `API_OBJECT_STORAGE_PATH_STYLE` | Key ID and secret are **Secrets**. Endpoints/bucket/region are owner decisions. Internal endpoint is API-to-storage; public endpoint is only for client-reachable presigned URLs. |
+| Release identity | `APP_NAME`, `APP_ENV`, `API_VERSION`, `GIT_SHA`, `LOG_LEVEL` | `APP_ENV=production` is an **Owner decision** and is enforced by `infra/docker-compose.prod.yml`. Startup validation (see below) applies only in that environment. Set version and optional SHA to the immutable release. Logging must not reveal request data. |
+| Database | `DATABASE_URL` (or alias `API_DB_DSN`) | **Secret**, backend-only async SQLAlchemy connection string to private PostgreSQL. Never place it in Expo, Vite, `apps/admin`, `app`, `src`, static files, or logs. Local Compose `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` configure only its local DB container; they are not client settings. Startup validation rejects an unset value, the built-in local DSN, placeholders, non-`postgresql+asyncpg` URLs, loopback hosts (including `localhost` and `.localhost` names with a trailing DNS root dot), malformed hostnames and malformed, non-numeric, empty, zero or out-of-range ports. |
+| API tokens | `API_JWT_SECRET`, `API_ACCESS_TOKEN_TTL_MINUTES`, `API_REFRESH_TOKEN_TTL_DAYS`, `API_TOKEN_HASH_SECRET`, `API_JWT_ISSUER`, `API_JWT_AUDIENCE` | JWT and token-hash material are distinct **Secrets**. TTL and issuer/audience choices are owner decisions tested in staging. Startup validation requires at least 32 bytes each and rejects development defaults, placeholders, weak values and identical values. |
+| Legacy migration compatibility | `MIGRATION_ACCEPT_SUPABASE_JWT`, `SUPABASE_JWT_SECRET`, `SUPABASE_JWT_ISSUER`, `SUPABASE_JWT_AUDIENCE` | Keep `MIGRATION_ACCEPT_SUPABASE_JWT=false` in production. This disabled migration-only path is not a production runtime dependency; do not provision its signing key. Startup validation rejects an enabled flag. |
+| Auth email | `API_AUTH_CODE_TTL_MINUTES`, `API_EMAIL_ENABLED`, `API_EMAIL_FROM_ADDRESS`, `API_EMAIL_FROM_NAME`, `API_EMAIL_SMTP_HOST`, `API_EMAIL_SMTP_PORT`, `API_EMAIL_SMTP_USERNAME`, `API_EMAIL_SMTP_PASSWORD`, `API_EMAIL_SMTP_STARTTLS`, `API_AUTH_EMAIL_RATE_LIMIT_WINDOW_SECONDS`, `API_AUTH_EMAIL_RATE_LIMIT_MAX_ATTEMPTS`, `API_PUBLIC_APP_BASE_URL` | SMTP username/password are **Secrets**. Other values are owner decisions. Leave email disabled until a reviewed delivery path works. When enabled, startup validation requires host, sender, matching credentials and STARTTLS. |
+| Browser CORS | `API_CORS_ALLOWED_ORIGINS` | **Owner decision**, comma-separated exact browser origins. Do not use a wildcard for credentialed traffic. Startup validation requires a non-empty allowlist of exact HTTPS origins. |
+| Object storage | `API_OBJECT_STORAGE_ENABLED`, `API_OBJECT_STORAGE_ENDPOINT_URL`, `API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL`, `API_OBJECT_STORAGE_REGION`, `API_OBJECT_STORAGE_BUCKET`, `API_OBJECT_STORAGE_ACCESS_KEY_ID`, `API_OBJECT_STORAGE_SECRET_ACCESS_KEY`, `API_OBJECT_STORAGE_PATH_STYLE` | Key ID and secret are **Secrets**. Endpoints/bucket/region are owner decisions. Internal endpoint is API-to-storage; public endpoint is only for client-reachable presigned URLs. When enabled, startup validation requires HTTPS endpoints with valid ports, complete configuration and a public HTTPS `API_EVENT_IMAGE_PUBLIC_BASE_URL` (no HTTP, loopback, private or development host). |
 | Avatar limits | `API_AVATAR_UPLOAD_URL_TTL_SECONDS`, `API_AVATAR_READ_URL_TTL_SECONDS`, `API_AVATAR_MAX_SIZE_BYTES` | Owner decisions within code limits. Current defaults are 300 seconds and 5 MiB. |
-| Push worker | `API_PUSH_ENABLED`, `API_PUSH_PRODUCTION_SIGNOFF`, `API_PUSH_TOKEN_ENVIRONMENT`, `API_EXPO_PUSH_ACCESS_TOKEN`, `API_EXPO_PUSH_SEND_URL`, `API_EXPO_PUSH_RECEIPTS_URL`, `API_PUSH_POLL_INTERVAL_SECONDS`, `API_PUSH_RECEIPT_DELAY_MINUTES`, `API_PUSH_REQUEST_TIMEOUT_SECONDS` | Keep disabled unless separately approved. The access token is a **Secret**. Production sends require both enabled and explicit signoff. |
-| Privacy erasure worker | `API_PRIVACY_ERASURE_WORKER_ENABLED`, `API_PRIVACY_ERASURE_POLL_INTERVAL_SECONDS`, `API_PRIVACY_ERASURE_BATCH_SIZE` | Backend-only. Defaults are disabled, 30 seconds, and 10 requests; code bounds are 1-3600 seconds and 1-100 requests. Enable only on the dedicated worker process after all prerequisites below are present. Do not expose these values to clients. |
+| Push worker | `API_PUSH_ENABLED`, `API_PUSH_PRODUCTION_SIGNOFF`, `API_PUSH_TOKEN_ENVIRONMENT`, `API_EXPO_PUSH_ACCESS_TOKEN`, `API_EXPO_PUSH_SEND_URL`, `API_EXPO_PUSH_RECEIPTS_URL`, `API_PUSH_POLL_INTERVAL_SECONDS`, `API_PUSH_RECEIPT_DELAY_MINUTES`, `API_PUSH_REQUEST_TIMEOUT_SECONDS` | Keep disabled unless separately approved. The access token is a **Secret**. Production sends require both enabled and explicit signoff. Push enabled without signoff does not block startup: sending stays prohibited by the unchanged runtime sign-off gate. With signoff, startup validation requires HTTPS Expo URLs with valid ports and rejects a placeholder access token. |
+| Privacy erasure worker | `API_PRIVACY_ERASURE_WORKER_ENABLED`, `API_PRIVACY_ERASURE_POLL_INTERVAL_SECONDS`, `API_PRIVACY_ERASURE_BATCH_SIZE` | Backend-only. Defaults are disabled, 30 seconds, and 10 requests; code bounds are 1-3600 seconds and 1-100 requests. Enable only on the dedicated worker process after all prerequisites below are present. Do not expose these values to clients. Startup validation enforces the storage, email, notification-encryption and register-prefix prerequisites. |
 | Privacy erasure prerequisites | `API_PRIVACY_ERASURE_FINANCIAL_RETENTION_DAYS`, `API_PRIVACY_ERASURE_NOTIFICATION_KEY_B64`, `API_PRIVACY_ERASURE_NOTIFICATION_KEY_ID`, `API_PRIVACY_ERASURE_NOTIFICATION_DELIVERY_WINDOW_HOURS`, `API_PRIVACY_ERASURE_REGISTER_PREFIX`, email and object-storage settings | Encryption/storage credentials are **Secrets**. A positive owner/legal-approved retention duration is mandatory when finalized financial evidence is found; no production duration is defined by the repository. Missing mandatory configuration fails closed and leaves the account `deletion_pending`. |
 
 Never include production values in image layers, labels, shell history, process
 listings, committed env files, admin static assets, or mobile configuration.
 Rotate a leaked secret and follow [incident response](incident-response.md).
+
+### Fail-closed production configuration validation
+
+`apps/api/app/core/config.py` is the source of truth. When `APP_ENV=production`
+(matched case-insensitively after trimming) the settings layer validates the
+whole contract while settings are constructed. FastAPI startup, Alembic and
+the privacy-erasure worker therefore refuse to start before serving a request,
+opening a database connection or running a migration. The production Compose
+file forces `APP_ENV=production` for the backend, migration and
+privacy-erasure services. Local, test and other non-production environments
+are unchanged.
+
+Validation errors contain only trusted setting names and controlled reasons.
+They never contain secret values, passwords, tokens, connection strings, URLs
+or other configuration values, including in tracebacks and logs: framework-
+generated validation errors are reduced to the setting name and a fixed,
+controlled reason, raw exception messages and validation context are never
+interpolated, and exception chaining is suppressed.
+
+Required production configuration:
+
+- `DATABASE_URL`: an explicit `postgresql+asyncpg` URL with a host, a valid
+  port and a database name on the private database network.
+- `API_JWT_SECRET` and `API_TOKEN_HASH_SECRET`: independent secrets of at least
+  32 random bytes each. The length and variety checks are a minimum hygiene
+  gate and do not prove that a value is random.
+- `API_CORS_ALLOWED_ORIGINS`: a non-empty allowlist of exact HTTPS origins.
+- `PUBLIC_WEB_BASE_URL` and `API_PUBLIC_APP_BASE_URL`: absolute HTTPS URLs.
+  The participant-session cookie contract is unchanged.
+- `MIGRATION_ACCEPT_SUPABASE_JWT=false`.
+- Every enabled integration must satisfy its existing contract; disabled
+  integrations require no credentials.
+
+Explicit rejection conditions:
+
+| Area | Rejected |
+| --- | --- |
+| Signing and hashing secrets | unset, empty, shorter than 32 bytes, built-in development default or other committed local/example value, example placeholder, known weak value, repeated or low-variety value; identical `API_JWT_SECRET` and `API_TOKEN_HASH_SECRET` |
+| Database | unset, empty, built-in local development DSN, placeholder, not a `postgresql+asyncpg` URL with host and database name, whitespace, control characters or malformed hostname, malformed, non-numeric, empty, zero or out-of-range port, loopback host including `localhost`/`.localhost` names with a trailing DNS root dot |
+| Legacy compatibility | `MIGRATION_ACCEPT_SUPABASE_JWT` enabled |
+| CORS | empty allowlist or empty entry; wildcard; HTTP; malformed origin; credentials, path (including a trailing slash), query or fragment; default HTTPS port; non-lowercase host; loopback, private or non-public address; localhost; single-label host; `.local`, `.localhost`, `.internal` or `.test` host |
+| Public URLs | not an absolute HTTPS URL; credentials, query or fragment; whitespace, control characters or malformed hostname; malformed, non-numeric, empty, zero or out-of-range port; loopback host including `localhost`/`.localhost` names with a trailing DNS root dot |
+| Email enabled | missing `API_EMAIL_SMTP_HOST` or `API_EMAIL_FROM_ADDRESS`; placeholder or development SMTP host; built-in placeholder sender; only one of SMTP username and password; `API_EMAIL_SMTP_STARTTLS=false` |
+| Object storage enabled | missing or non-HTTPS endpoint or public endpoint; endpoint or public endpoint with an invalid port or malformed hostname; missing region, bucket, event-image bucket, access key id, secret access key or `API_EVENT_IMAGE_PUBLIC_BASE_URL`; `API_EVENT_IMAGE_PUBLIC_BASE_URL` using HTTP, a loopback host, a development host, a malformed hostname or a non-public IP address (multicast, unspecified, loopback, private, link-local or reserved); placeholder or committed local values |
+| Privacy-erasure worker enabled | object storage or email not enabled; missing notification key, key id or explicit delivery window; notification key not valid base64 for exactly 32 bytes or equal to the committed local key; invalid `API_PRIVACY_ERASURE_REGISTER_PREFIX` |
+| Push enabled with `API_PUSH_PRODUCTION_SIGNOFF=true` | non-HTTPS Expo send or receipts URL; Expo URL with an invalid port; placeholder access token |
+
+The documented `.invalid` bootstrap origins and public URLs stay valid as inert
+placeholders that authorize no real browser origin; they are not public cutover
+values. The conditional financial-retention duration for the privacy-erasure
+worker remains a runtime fail-closed gate, and the runtime push sign-off gate
+in `push_sending_allowed` is unchanged. Push enabled without
+`API_PUSH_PRODUCTION_SIGNOFF=true` does not block startup: the API, Alembic
+and unrelated workers start, and sending stays prohibited by that gate.
+
+Safe validation commands (owner-only, on the production host; no values are
+printed):
+
+```bash
+cd /opt/sredi-svoih-app
+sudo docker compose \
+  --env-file infra/env/.env.compose.production \
+  -f infra/docker-compose.prod.yml \
+  config --quiet
+
+sudo docker compose \
+  --env-file infra/env/.env.compose.production \
+  -f infra/docker-compose.prod.yml \
+  run --rm --no-deps api_backend \
+  python -c "from app.core.config import get_settings; get_settings(); print('production configuration OK')"
+```
+
+Owner-only pre-deployment validation:
+
+- [ ] The intended immutable release is checked out and recorded.
+- [ ] `docker compose ... config --quiet` succeeds without output.
+- [ ] The configuration validation command reports
+      `production configuration OK` for that exact release.
+- [ ] Every enabled optional integration has its reviewed configuration;
+      disabled integrations stay disabled.
+- [ ] The `.invalid` bootstrap origins are still in place, or a reviewed
+      CORS/public-URL cutover is part of this release.
+
+Release stop conditions:
+
+- the configuration validation command reports any offending setting;
+- validation was not run against the exact release being deployed;
+- passing validation would require weakening validation, changing an
+  enablement flag, recreating an env file or rotating a credential merely to
+  satisfy the check;
+- a real secret, password, token or connection string appears in any output,
+  diff, log or report;
+- the deployed configuration differs from the validated configuration.
+
+Recovery if configuration validation fails:
+
+1. Read the reported setting names. They are safe to share; the values are not.
+2. Correct only the offending settings in the owner-managed env file
+   (`infra/env/.env.api.production`, mode `0600`) without printing it. Do not
+   recreate the file or change unrelated values.
+3. Re-run the validation command until it reports
+   `production configuration OK`, then continue the normal deployment order.
+4. If a secret is genuinely weak, a placeholder, too short or reused between
+   the two secrets, rotation is a separate reviewed owner operation: a new
+   `API_JWT_SECRET` invalidates issued access tokens, and a new
+   `API_TOKEN_HASH_SECRET` invalidates hashed auth tokens, invite codes and
+   derived session hashes and changes the erasure-register key fingerprint.
+5. Validation never modifies data, schema, credentials or PostgreSQL roles. Use
+   the normal owner-run service commands if a service must be stopped.
+
+The bootstrap context and secret-file boundary are documented in
+[production secrets and first-start checklist](prod-secrets.md).
 
 ### Admin CORS and browser configuration
 
@@ -425,6 +542,8 @@ API_CORS_ALLOWED_ORIGINS=https://<admin-domain>
 
 Add every separately hosted staging/production admin origin explicitly,
 comma-separated. An origin is scheme + host + optional port, not `/admin`.
+Startup validation rejects a trailing slash, a path, a query, a fragment,
+credentials, a wildcard, HTTP and localhost or development origins.
 
 Build web-admin with browser-safe values only:
 
@@ -498,13 +617,25 @@ infrastructure. Run them only after owner approval and secret injection.
    docker compose \
      --env-file infra/env/.env.compose.production \
      -f infra/docker-compose.prod.yml \
-     config
+     config --quiet
+
+   docker compose \
+     --env-file infra/env/.env.compose.production \
+     -f infra/docker-compose.prod.yml \
+     run --rm --no-deps api_backend \
+     python -c "from app.core.config import get_settings; get_settings(); print('production configuration OK')"
 
    docker compose \
      --env-file infra/env/.env.compose.production \
      -f infra/docker-compose.prod.yml \
      build
    ```
+
+   Use `config --quiet`; plain `config` renders resolved values. The
+   configuration validation command loads the owner-managed API env file inside
+   the approved image and prints only `production configuration OK` or the
+   sanitized list of offending setting names. It opens no database connection
+   and starts no dependency.
 
    Confirm the resolved API binding is exactly loopback-only, PostgreSQL has no
    host binding, the database network is internal, and no local-only service is
@@ -597,6 +728,8 @@ dedicated worker.
   PostgreSQL, and storage administration endpoints are not public.
 - [ ] Production environment, exact CORS, private endpoints, release identity,
   and disabled compatibility bridge are reviewed without printing secrets.
+- [ ] Owner-only fail-closed configuration validation reports
+  `production configuration OK` for this exact release.
 - [ ] First instance passes public health/version and Alembic state is checked
   separately.
 - [ ] Start with an owner-approved canary. Monitor safe status/latency,

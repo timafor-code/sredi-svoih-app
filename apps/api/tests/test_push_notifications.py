@@ -39,6 +39,7 @@ from app.services.expo_push import (
 )
 from app.workers import push_notifications as push_worker_module
 from app.workers.push_notifications import PushNotificationWorker
+from tests.test_production_security_config import load_production_settings
 
 
 def _now() -> datetime:
@@ -678,12 +679,15 @@ class PushNotificationPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(disabled_client.calls, 0)
 
         production_client = NoNetworkExpoClient()
+        # Unsigned production push stays a supported configuration: startup
+        # accepts it and the runtime sign-off gate keeps sending prohibited.
+        production_settings = load_production_settings(
+            API_PUSH_ENABLED="true",
+            API_PUSH_PRODUCTION_SIGNOFF="false",
+        )
+        self.assertFalse(production_settings.push_sending_allowed)
         production_worker = PushNotificationWorker(
-            settings=Settings(
-                app_env="production",
-                api_push_enabled=True,
-                api_push_production_signoff=False,
-            ),
+            settings=production_settings,
             expo_client=production_client,
         )
         self.assertEqual(await production_worker.run_once(), 0)

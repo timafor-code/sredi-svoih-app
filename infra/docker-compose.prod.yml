@@ -7,6 +7,12 @@ x-api-service: &api-service
     dockerfile: Dockerfile
   env_file:
     - "${API_ENV_FILE:?Set API_ENV_FILE to the owner-managed production API env file}"
+  environment:
+    # Enforced for the backend, migration and privacy-erasure services: the
+    # production topology must never fall back to local development mode, even
+    # if the owner-managed env file omits or misstates APP_ENV. Compose gives
+    # this mapping precedence over env_file.
+    APP_ENV: production
 
 services:
   api_postgres:
