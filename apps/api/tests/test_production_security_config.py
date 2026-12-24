@@ -33,6 +33,12 @@ _LOCAL_TOKEN_HASH_SECRET = "local-dev-token-hash-secret-change-me-minimum-32-byt
 _LOCAL_DB_DSN = "postgresql+asyncpg://sredi_api:sredi_api@localhost:55432/sredi_api"
 _LOCAL_ERASURE_KEY_B64 = "c3JlZGktbG9jYWwtZXJhc3VyZS1rZXktMzItYnl0ZSE="
 
+# Synthetic credentials embedded in malformed URLs. They must never appear in a
+# configuration error, a formatted traceback or any startup output.
+_SYNTHETIC_URL_PASSWORD = "url-password-9f3ac7d1e5b2"
+_SYNTHETIC_URL_TOKEN = "url-token-5c2e8b71d4a0"
+_EMBEDDED_SYNTHETIC_SECRETS = (_SYNTHETIC_URL_PASSWORD, _SYNTHETIC_URL_TOKEN)
+
 _SENSITIVE_ENV_NAMES = frozenset(
     {
         "API_JWT_SECRET",
@@ -136,6 +142,23 @@ def _sensitive_values(env: dict[str, str]) -> list[str]:
     return [env[name] for name in sorted(_SENSITIVE_ENV_NAMES) if env.get(name)]
 
 
+def _leaked_values(output: str, env: dict[str, str]) -> list[str]:
+    """Return every sensitive value that reached `output`."""
+    leaked = [value for value in _sensitive_values(env) if value in output]
+    leaked.extend(value for value in _EMBEDDED_SYNTHETIC_SECRETS if value in output)
+    return leaked
+
+
+def _load_settings_sanitized(env: dict[str, str]) -> Settings:
+    """Load settings through get_settings() so framework errors are sanitized."""
+    with patch.dict(os.environ, env, clear=True):
+        get_settings.cache_clear()
+        try:
+            return get_settings()
+        finally:
+            get_settings.cache_clear()
+
+
 def _find_compose_file() -> Path | None:
     for parent in Path(__file__).resolve().parents:
         candidate = parent / _COMPOSE_RELATIVE_PATH
@@ -158,6 +181,22 @@ class ProductionConfigurationValidationTests(unittest.TestCase):
             any(setting in problem for problem in error.problems),
             error.problems,
         )
+        return error
+
+    def assertRefusedSanitized(
+        self,
+        setting: str,
+        **overrides: object,
+    ) -> ConfigurationValidationError:
+        """Assert a value-free refusal through the sanitized entry-point path."""
+        env = synthetic_production_environment(**overrides)
+        with self.assertRaises(ConfigurationValidationError) as caught:
+            _load_settings_sanitized(env)
+        error = caught.exception
+        rendered = "".join(traceback.format_exception(error))
+        self.assertIn(setting, str(error))
+        self.assertEqual(_leaked_values(str(error), env), [])
+        self.assertEqual(_leaked_values(rendered, env), [])
         return error
 
     def test_valid_production_configuration_is_accepted(self) -> None:
@@ -491,11 +530,6 @@ class ProductionConfigurationValidationTests(unittest.TestCase):
                 {**worker, "API_PRIVACY_ERASURE_REGISTER_PREFIX": "register//v1"},
             ),
             (
-                "push without production signoff",
-                "API_PUSH_PRODUCTION_SIGNOFF",
-                {"API_PUSH_ENABLED": "true"},
-            ),
-            (
                 "push with http endpoint",
                 "API_EXPO_PUSH_SEND_URL",
                 {**push, "API_EXPO_PUSH_SEND_URL": "http://exp.host/--/api/v2/push/send"},
@@ -525,6 +559,306 @@ class ProductionConfigurationValidationTests(unittest.TestCase):
         self.assertFalse(settings.api_object_storage_enabled)
         self.assertFalse(settings.api_privacy_erasure_worker_enabled)
         self.assertFalse(settings.api_push_enabled)
+
+    def test_production_database_url_rejects_invalid_ports(self) -> None:
+        for label, port in (
+            ("non-numeric", "notaport"),
+            ("negative", "-1"),
+            ("zero", "0"),
+            ("out of range", "70000"),
+            ("empty", ""),
+        ):
+            with self.subTest(case=label):
+                self.assertRejected(
+                    "DATABASE_URL",
+                    DATABASE_URL=(
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_URL_PASSWORD}@api_postgres:{port}/sredi_api"
+                    ),
+                )
+
+    def test_production_database_url_accepts_valid_ports(self) -> None:
+        for label, authority in (
+            ("default port", "api_postgres:5432"),
+            ("custom port", "api_postgres:65432"),
+            ("no port", "api_postgres"),
+        ):
+            with self.subTest(case=label):
+                settings = load_production_settings(
+                    DATABASE_URL=(
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_DB_PASSWORD}@{authority}/sredi_api"
+                    ),
+                )
+                self.assertTrue(settings.is_production)
+
+    def test_integration_https_urls_reject_invalid_ports(self) -> None:
+        storage = _VALID_OBJECT_STORAGE_ENV
+        push = _VALID_PUSH_ENV
+        for label, setting, overrides in (
+            (
+                "storage endpoint",
+                "API_OBJECT_STORAGE_ENDPOINT_URL",
+                {
+                    **storage,
+                    "API_OBJECT_STORAGE_ENDPOINT_URL": "https://s3.sredisvoihapp.ru:notaport",
+                },
+            ),
+            (
+                "storage public endpoint",
+                "API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL",
+                {
+                    **storage,
+                    "API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL": "https://cdn.sredisvoihapp.ru:0",
+                },
+            ),
+            (
+                "push send url",
+                "API_EXPO_PUSH_SEND_URL",
+                {
+                    **push,
+                    "API_EXPO_PUSH_SEND_URL": "https://exp.host:70000/--/api/v2/push/send",
+                },
+            ),
+            (
+                "push receipts url",
+                "API_EXPO_PUSH_RECEIPTS_URL",
+                {
+                    **push,
+                    "API_EXPO_PUSH_RECEIPTS_URL": "https://exp.host:/--/api/v2/push/getReceipts",
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertRejected(setting, **overrides)
+
+    def test_integration_https_urls_accept_valid_ports(self) -> None:
+        settings = load_production_settings(
+            **{
+                **_VALID_OBJECT_STORAGE_ENV,
+                **_VALID_PUSH_ENV,
+                "API_OBJECT_STORAGE_ENDPOINT_URL": "https://s3.sredisvoihapp.ru:8443",
+                "API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL": "https://cdn.sredisvoihapp.ru:8443",
+                "API_EXPO_PUSH_SEND_URL": "https://exp.host:8443/--/api/v2/push/send",
+                "API_EXPO_PUSH_RECEIPTS_URL": "https://exp.host:8443/--/api/v2/push/getReceipts",
+            },
+        )
+        self.assertTrue(settings.is_production)
+        self.assertTrue(settings.push_sending_allowed)
+
+    def test_public_base_urls_reject_invalid_ports(self) -> None:
+        for setting, value in (
+            ("PUBLIC_WEB_BASE_URL", "https://public-web.example.invalid:notaport"),
+            ("PUBLIC_WEB_BASE_URL", "https://public-web.example.invalid:0"),
+            ("API_PUBLIC_APP_BASE_URL", "https://public-app.example.invalid:70000"),
+            ("API_PUBLIC_APP_BASE_URL", "https://public-app.example.invalid:"),
+        ):
+            with self.subTest(setting=setting, value=value):
+                self.assertRefusedSanitized(setting, **{setting: value})
+
+    def test_event_image_public_base_url_requires_public_https(self) -> None:
+        storage = _VALID_OBJECT_STORAGE_ENV
+        for label, value in (
+            ("http loopback host", "http://localhost:9000/event-images"),
+            ("http loopback address", "http://127.0.0.1:9000/event-images"),
+            ("http loopback ipv6", "http://[::1]:9000/event-images"),
+            ("https loopback host", "https://localhost/event-images"),
+            (
+                "localhost suffix",
+                f"https://{_SYNTHETIC_URL_TOKEN}.localhost/event-images",
+            ),
+            ("test suffix", "https://cdn.test/event-images"),
+        ):
+            with self.subTest(case=label):
+                self.assertRejected(
+                    "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+                    **{**storage, "API_EVENT_IMAGE_PUBLIC_BASE_URL": value},
+                )
+
+    def test_event_image_public_base_url_framework_errors_are_sanitized(self) -> None:
+        storage = _VALID_OBJECT_STORAGE_ENV
+        for label, value in (
+            ("internal host", "https://api-object-storage/event-images"),
+            ("private address", "https://10.0.0.5/event-images"),
+            (
+                "credentials",
+                f"https://user:{_SYNTHETIC_URL_TOKEN}@cdn.sredisvoihapp.ru/event-images",
+            ),
+            ("malformed port", "https://cdn.sredisvoihapp.ru:notaport/event-images"),
+        ):
+            with self.subTest(case=label):
+                self.assertRefusedSanitized(
+                    "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+                    **{**storage, "API_EVENT_IMAGE_PUBLIC_BASE_URL": value},
+                )
+
+    def test_event_image_public_base_url_is_ignored_when_storage_is_disabled(
+        self,
+    ) -> None:
+        settings = load_production_settings(
+            API_EVENT_IMAGE_PUBLIC_BASE_URL="http://localhost:9000/event-images",
+        )
+        self.assertTrue(settings.is_production)
+        self.assertFalse(settings.api_object_storage_enabled)
+
+    def test_event_image_public_base_url_accepts_public_https(self) -> None:
+        settings = load_production_settings(**_VALID_OBJECT_STORAGE_ENV)
+        self.assertEqual(
+            settings.api_event_image_public_base_url,
+            "https://cdn.sredisvoihapp.ru/event-images",
+        )
+
+    def test_unsigned_production_push_configuration_is_accepted(self) -> None:
+        settings = load_production_settings(
+            API_PUSH_ENABLED="true",
+            API_PUSH_PRODUCTION_SIGNOFF="false",
+        )
+        self.assertTrue(settings.is_production)
+        self.assertTrue(settings.api_push_enabled)
+        self.assertFalse(settings.api_push_production_signoff)
+        self.assertFalse(settings.push_sending_allowed)
+
+    def test_unsigned_production_push_configuration_skips_push_validation(self) -> None:
+        settings = load_production_settings(
+            API_PUSH_ENABLED="true",
+            API_PUSH_PRODUCTION_SIGNOFF="false",
+            API_EXPO_PUSH_SEND_URL="http://exp.host/--/api/v2/push/send",
+            API_EXPO_PUSH_RECEIPTS_URL="https://exp.host:70000/--/api/v2/push/getReceipts",
+            API_EXPO_PUSH_ACCESS_TOKEN="replace-with-expo-access-token",
+        )
+        self.assertTrue(settings.is_production)
+        self.assertFalse(settings.push_sending_allowed)
+
+    def test_signed_production_push_configuration_is_validated(self) -> None:
+        push = _VALID_PUSH_ENV
+        for label, setting, overrides in (
+            (
+                "http send url",
+                "API_EXPO_PUSH_SEND_URL",
+                {**push, "API_EXPO_PUSH_SEND_URL": "http://exp.host/--/api/v2/push/send"},
+            ),
+            (
+                "placeholder token",
+                "API_EXPO_PUSH_ACCESS_TOKEN",
+                {
+                    **push,
+                    "API_EXPO_PUSH_ACCESS_TOKEN": "replace-with-expo-access-token",
+                },
+            ),
+            (
+                "invalid port",
+                "API_EXPO_PUSH_RECEIPTS_URL",
+                {
+                    **push,
+                    "API_EXPO_PUSH_RECEIPTS_URL": "https://exp.host:0/--/api/v2/push/getReceipts",
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertRejected(setting, **overrides)
+
+    def test_signed_production_push_configuration_allows_sending(self) -> None:
+        settings = load_production_settings(**_VALID_PUSH_ENV)
+        self.assertTrue(settings.push_sending_allowed)
+
+    def test_production_rule_errors_never_expose_configuration_values(self) -> None:
+        for label, setting, overrides in (
+            (
+                "database port",
+                "DATABASE_URL",
+                {
+                    "DATABASE_URL": (
+                        "postgresql+asyncpg://sredi_api:"
+                        f"{_SYNTHETIC_URL_PASSWORD}@api_postgres:notaport/sredi_api"
+                    ),
+                },
+            ),
+            (
+                "storage endpoint",
+                "API_OBJECT_STORAGE_ENDPOINT_URL",
+                {
+                    **_VALID_OBJECT_STORAGE_ENV,
+                    "API_OBJECT_STORAGE_ENDPOINT_URL": (
+                        f"https://user:{_SYNTHETIC_URL_PASSWORD}@s3.sredisvoihapp.ru:70000"
+                    ),
+                },
+            ),
+            (
+                "event image url",
+                "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+                {
+                    **_VALID_OBJECT_STORAGE_ENV,
+                    "API_EVENT_IMAGE_PUBLIC_BASE_URL": (
+                        f"https://{_SYNTHETIC_URL_TOKEN}.localhost/event-images"
+                    ),
+                },
+            ),
+            (
+                "push send url",
+                "API_EXPO_PUSH_SEND_URL",
+                {
+                    **_VALID_PUSH_ENV,
+                    "API_EXPO_PUSH_SEND_URL": (
+                        f"https://user:{_SYNTHETIC_URL_TOKEN}@exp.host:0/--/api/v2/push/send"
+                    ),
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                env = synthetic_production_environment(**overrides)
+                with self.assertRaises(ConfigurationValidationError) as caught:
+                    _load_environment(env)
+                error = caught.exception
+                rendered = "".join(traceback.format_exception(error))
+                self.assertIn(setting, str(error))
+                self.assertEqual(_leaked_values(str(error), env), [])
+                self.assertEqual(_leaked_values(rendered, env), [])
+
+    def test_framework_errors_never_expose_configuration_values(self) -> None:
+        storage = _VALID_OBJECT_STORAGE_ENV
+        for label, setting, overrides in (
+            (
+                "public url credentials",
+                "PUBLIC_WEB_BASE_URL",
+                {
+                    "PUBLIC_WEB_BASE_URL": (
+                        f"https://user:{_SYNTHETIC_URL_PASSWORD}@public-web.example.invalid"
+                    ),
+                },
+            ),
+            (
+                "public url malformed port",
+                "PUBLIC_WEB_BASE_URL",
+                {"PUBLIC_WEB_BASE_URL": "https://public-web.example.invalid:notaport"},
+            ),
+            (
+                "malformed ipv6 url",
+                "PUBLIC_WEB_BASE_URL",
+                {"PUBLIC_WEB_BASE_URL": "https://[bad"},
+            ),
+            (
+                "event image credentials",
+                "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+                {
+                    **storage,
+                    "API_EVENT_IMAGE_PUBLIC_BASE_URL": (
+                        f"https://user:{_SYNTHETIC_URL_TOKEN}@cdn.sredisvoihapp.ru/event-images"
+                    ),
+                },
+            ),
+            (
+                "integer parsing",
+                "API_ACCESS_TOKEN_TTL_MINUTES",
+                {"API_ACCESS_TOKEN_TTL_MINUTES": _SYNTHETIC_URL_TOKEN},
+            ),
+            (
+                "literal",
+                "API_PUSH_TOKEN_ENVIRONMENT",
+                {"API_PUSH_TOKEN_ENVIRONMENT": _SYNTHETIC_URL_PASSWORD},
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertRefusedSanitized(setting, **overrides)
 
     def test_custom_validation_errors_are_secret_free(self) -> None:
         for label, overrides in (
@@ -621,8 +955,7 @@ class EntryPointStartupTests(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0, output)
         for setting in settings:
             self.assertIn(setting, output)
-        for value in _sensitive_values(env):
-            self.assertNotIn(value, output)
+        self.assertEqual(_leaked_values(output, env), [])
         # No database connection may be attempted before validation fails.
         self.assertNotIn("api_test_postgres", output)
         self.assertNotIn("api_postgres", output)
@@ -675,6 +1008,62 @@ class EntryPointStartupTests(unittest.TestCase):
             completed,
             synthetic_production_environment(**overrides),
             "API_TOKEN_HASH_SECRET",
+        )
+
+
+    def test_entry_points_refuse_malformed_urls_without_leaking_values(self) -> None:
+        overrides = {
+            "DATABASE_URL": (
+                "postgresql+asyncpg://sredi_api:"
+                f"{_SYNTHETIC_URL_PASSWORD}@api_postgres:notaport/sredi_api"
+            ),
+        }
+        env = synthetic_production_environment(**overrides)
+        for label, args in (
+            ("api", ["-c", "from app.main import app"]),
+            ("alembic", ["-m", "alembic", "upgrade", "base", "--sql"]),
+            ("worker", ["-m", "app.workers.privacy_erasure"]),
+        ):
+            with self.subTest(entry_point=label):
+                completed = self._run(args, **overrides)
+                self._assert_refused(completed, env, "DATABASE_URL")
+
+    def test_entry_points_refuse_framework_errors_without_leaking_values(self) -> None:
+        overrides = {
+            "PUBLIC_WEB_BASE_URL": (
+                f"https://user:{_SYNTHETIC_URL_TOKEN}@public-web.example.invalid"
+            ),
+        }
+        env = synthetic_production_environment(**overrides)
+        for label, args in (
+            ("api", ["-c", "from app.main import app"]),
+            ("alembic", ["-m", "alembic", "upgrade", "base", "--sql"]),
+            ("worker", ["-m", "app.workers.privacy_erasure"]),
+        ):
+            with self.subTest(entry_point=label):
+                completed = self._run(args, **overrides)
+                self._assert_refused(completed, env, "PUBLIC_WEB_BASE_URL")
+
+    def test_entry_points_accept_unsigned_production_push_configuration(self) -> None:
+        overrides = {
+            "API_PUSH_ENABLED": "true",
+            "API_PUSH_PRODUCTION_SIGNOFF": "false",
+        }
+        api = self._run(
+            ["-c", "from app.main import app; print('startup-ok')"],
+            **overrides,
+        )
+        self.assertEqual(api.returncode, 0, api.stderr)
+        self.assertIn("startup-ok", api.stdout)
+
+        alembic = self._run(["-m", "alembic", "upgrade", "base", "--sql"], **overrides)
+        self.assertEqual(alembic.returncode, 0, alembic.stderr[-3000:])
+
+        worker = self._run(["-m", "app.workers.privacy_erasure"], **overrides)
+        self.assertEqual(worker.returncode, 0, worker.stderr)
+        self.assertIn(
+            "Privacy erasure worker disabled",
+            worker.stdout + worker.stderr,
         )
 
 

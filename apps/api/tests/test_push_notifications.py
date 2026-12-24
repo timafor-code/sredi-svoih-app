@@ -679,15 +679,15 @@ class PushNotificationPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(disabled_client.calls, 0)
 
         production_client = NoNetworkExpoClient()
-        # Startup now refuses an unsigned production push configuration, so the
-        # runtime sign-off gate is exercised with post-construction overrides.
+        # Unsigned production push stays a supported configuration: startup
+        # accepts it and the runtime sign-off gate keeps sending prohibited.
+        production_settings = load_production_settings(
+            API_PUSH_ENABLED="true",
+            API_PUSH_PRODUCTION_SIGNOFF="false",
+        )
+        self.assertFalse(production_settings.push_sending_allowed)
         production_worker = PushNotificationWorker(
-            settings=load_production_settings().model_copy(
-                update={
-                    "api_push_enabled": True,
-                    "api_push_production_signoff": False,
-                },
-            ),
+            settings=production_settings,
             expo_client=production_client,
         )
         self.assertEqual(await production_worker.run_once(), 0)

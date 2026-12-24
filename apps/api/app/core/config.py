@@ -274,8 +274,12 @@ class Settings(BaseSettings):
     @field_validator("public_web_base_url")
     @classmethod
     def validate_public_web_base_url(cls, value: str) -> str:
-        parsed = urlsplit(value.strip())
-        if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
+        parsed = _split_url(value.strip())
+        if (
+            parsed is None
+            or parsed.scheme not in {"http", "https"}
+            or parsed.hostname is None
+        ):
             raise ValueError("PUBLIC_WEB_BASE_URL must be an absolute HTTP(S) URL")
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("PUBLIC_WEB_BASE_URL must not contain user info")
@@ -296,10 +300,8 @@ class Settings(BaseSettings):
                 "PUBLIC_WEB_BASE_URL requires HTTPS outside localhost/loopback",
             )
 
-        try:
-            parsed.port
-        except ValueError as exc:
-            raise ValueError("PUBLIC_WEB_BASE_URL has an invalid port") from exc
+        if _malformed_port(parsed):
+            raise ValueError("PUBLIC_WEB_BASE_URL has an invalid port")
 
         return urlunsplit(
             (
@@ -345,8 +347,12 @@ class Settings(BaseSettings):
         if not normalized:
             return ""
 
-        parsed = urlsplit(normalized)
-        if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
+        parsed = _split_url(normalized)
+        if (
+            parsed is None
+            or parsed.scheme not in {"http", "https"}
+            or parsed.hostname is None
+        ):
             raise ValueError(
                 "API_EVENT_IMAGE_PUBLIC_BASE_URL must be an absolute HTTP(S) URL",
             )
@@ -388,12 +394,10 @@ class Settings(BaseSettings):
                 "API_EVENT_IMAGE_PUBLIC_BASE_URL must not use an internal hostname",
             )
 
-        try:
-            parsed.port
-        except ValueError as exc:
+        if _malformed_port(parsed):
             raise ValueError(
                 "API_EVENT_IMAGE_PUBLIC_BASE_URL has an invalid port",
-            ) from exc
+            )
 
         return urlunsplit(
             (
@@ -426,6 +430,43 @@ def _split_url(value: str) -> SplitResult | None:
         return urlsplit(value)
     except ValueError:
         return None
+
+
+def _port_value(parsed: SplitResult) -> tuple[bool, int | None]:
+    """Read the URL port without exposing parser messages."""
+    try:
+        return True, parsed.port
+    except ValueError:
+        return False, None
+
+
+def _malformed_port(parsed: SplitResult) -> bool:
+    return not _port_value(parsed)[0]
+
+
+def _has_empty_port(parsed: SplitResult) -> bool:
+    """True when the authority declares a port separator without a value."""
+    authority = parsed.netloc.rpartition("@")[2]
+    if authority.startswith("["):
+        closing = authority.find("]")
+        if closing == -1:
+            return False
+        remainder = authority[closing + 1 :]
+        return remainder.startswith(":") and not remainder[1:]
+    _, separator, port = authority.partition(":")
+    return bool(separator) and not port
+
+
+def _url_port_problem(parsed: SplitResult) -> str | None:
+    """Safe reason for a malformed, empty, zero or out-of-range URL port."""
+    valid, port = _port_value(parsed)
+    if not valid:
+        return "must not contain a malformed or out-of-range port"
+    if _has_empty_port(parsed):
+        return "must not contain an empty port"
+    if port == 0:
+        return "must not use port 0"
+    return None
 
 
 def _is_loopback_hostname(hostname: str) -> bool:
@@ -510,6 +551,9 @@ def _database_problem(db_dsn: str, *, configured: bool) -> str | None:
             "DATABASE_URL must be an absolute postgresql+asyncpg URL "
             "with a host and database name"
         )
+    port_reason = _url_port_problem(parsed)
+    if port_reason is not None:
+        return f"DATABASE_URL {port_reason}"
     if _is_loopback_hostname(parsed.hostname):
         return "DATABASE_URL must not target a loopback host in production"
     return None
@@ -541,11 +585,8 @@ def _cors_origin_problem(origin: str) -> str | None:
         return "must not contain a query or fragment"
 
     hostname = parsed.hostname
-    try:
-        port = parsed.port
-    except ValueError:
-        return "must not contain an invalid port"
-    if port == 0:
+    valid_port, port = _port_value(parsed)
+    if not valid_port or port == 0:
         return "must not contain an invalid port"
     if port == 443:
         return "must not include the default HTTPS port"
@@ -603,6 +644,9 @@ def _public_url_problem(name: str, value: str) -> str | None:
         return f"{name} must not contain credentials"
     if parsed.query or parsed.fragment:
         return f"{name} must not contain a query or fragment"
+    port_reason = _url_port_problem(parsed)
+    if port_reason is not None:
+        return f"{name} {port_reason}"
     if _is_loopback_hostname(parsed.hostname):
         return f"{name} must not use a loopback host in production"
     return None
@@ -621,8 +665,31 @@ def _https_endpoint_problem(name: str, value: str) -> str | None:
         return f"{name} must not contain credentials"
     if parsed.query or parsed.fragment:
         return f"{name} must not contain a query or fragment"
+    port_reason = _url_port_problem(parsed)
+    if port_reason is not None:
+        return f"{name} {port_reason}"
     if _is_loopback_hostname(parsed.hostname):
         return f"{name} must not use a loopback host in production"
+    return None
+
+
+def _event_image_public_url_problem(name: str, value: str) -> str | None:
+    """Event images are client-reachable: require a public HTTPS base URL."""
+    reason = _https_endpoint_problem(name, value)
+    if reason is not None:
+        return reason
+    parsed = _split_url(value.strip())
+    if parsed is None or parsed.hostname is None:
+        return f"{name} must be an absolute HTTPS URL in production"
+    hostname = parsed.hostname
+    if _is_development_hostname(hostname):
+        return f"{name} must not use an internal or development host in production"
+    try:
+        address = ip_address(hostname)
+    except ValueError:
+        return None
+    if not address.is_global:
+        return f"{name} must not use a private or internal address in production"
     return None
 
 
@@ -703,14 +770,20 @@ def _object_storage_problems(settings: Settings) -> list[str]:
             "API_OBJECT_STORAGE_SECRET_ACCESS_KEY",
             settings.api_object_storage_secret_access_key,
         ),
-        (
-            "API_EVENT_IMAGE_PUBLIC_BASE_URL",
-            settings.api_event_image_public_base_url,
-        ),
     ):
         reason = _required_value_problem(name, value)
         if reason is not None:
             problems.append(reason)
+
+    # The event-image base URL is client-reachable, so production requires a
+    # public HTTPS URL even though the field validator tolerates local
+    # development values.
+    reason = _event_image_public_url_problem(
+        "API_EVENT_IMAGE_PUBLIC_BASE_URL",
+        settings.api_event_image_public_base_url,
+    )
+    if reason is not None:
+        problems.append(reason)
     return problems
 
 
@@ -775,14 +848,13 @@ def _privacy_erasure_worker_problems(settings: Settings) -> list[str]:
 
 
 def _push_problems(settings: Settings) -> list[str]:
-    if not settings.api_push_enabled:
+    # Push enabled without production sign-off must never block startup: the
+    # API, Alembic and unrelated workers start while sending stays prohibited
+    # by the runtime push_sending_allowed gate. Only a signed production
+    # configuration is validated before sending is allowed.
+    if not settings.api_push_enabled or not settings.api_push_production_signoff:
         return []
     problems: list[str] = []
-    if not settings.api_push_production_signoff:
-        problems.append(
-            "API_PUSH_PRODUCTION_SIGNOFF must be true when "
-            "API_PUSH_ENABLED=true in production"
-        )
     for name, value in (
         ("API_EXPO_PUSH_SEND_URL", settings.api_expo_push_send_url),
         ("API_EXPO_PUSH_RECEIPTS_URL", settings.api_expo_push_receipts_url),
@@ -857,25 +929,80 @@ def validate_production_configuration(settings: Settings) -> None:
         raise ConfigurationValidationError(problems, production=True)
 
 
-def _setting_name(loc: object) -> str:
+# Framework-generated validation errors may embed configuration values in their
+# message, input and context. Only these controlled reasons are ever surfaced.
+_SAFE_ERROR_TYPE_REASONS: dict[str, str] = {
+    "bool_parsing": "must be a boolean",
+    "bool_type": "must be a boolean",
+    "int_parsing": "must be an integer",
+    "int_type": "must be an integer",
+    "float_parsing": "must be a number",
+    "float_type": "must be a number",
+    "string_type": "must be a string",
+    "literal_error": "must be one of the supported values",
+    "greater_than": "must be greater than the allowed minimum",
+    "greater_than_equal": "must not be below the allowed minimum",
+    "less_than": "must be less than the allowed maximum",
+    "less_than_equal": "must not exceed the allowed maximum",
+    "missing": "must be provided",
+    "extra_forbidden": "is not a supported setting",
+    "value_error": "is invalid",
+}
+_SAFE_FIELD_REASONS: dict[str, str] = {
+    "public_web_base_url": (
+        "must be an absolute HTTP(S) URL without credentials, query, fragment "
+        "or an invalid port"
+    ),
+    "api_web_participant_session_cookie_domain": "must be a valid cookie domain",
+    "api_object_storage_event_images_bucket": "must be a valid S3 bucket name",
+    "api_event_image_public_base_url": (
+        "must be an absolute HTTP(S) URL without credentials, query, fragment, "
+        "dot segments, internal hosts or an invalid port"
+    ),
+}
+_DEFAULT_SAFE_REASON = "is invalid"
+
+
+def _trusted_field_name(loc: object) -> str:
+    """Return the known settings field name for a framework error location."""
     if isinstance(loc, tuple) and loc and isinstance(loc[0], str):
-        return _ENV_NAMES.get(loc[0], loc[0].upper())
-    return "SETTINGS"
+        return loc[0] if loc[0] in _ENV_NAMES else ""
+    return ""
+
+
+def _setting_name(loc: object) -> str:
+    field = _trusted_field_name(loc)
+    return _ENV_NAMES.get(field, "SETTINGS") if field else "SETTINGS"
+
+
+def _safe_reason(field: str, error_type: object) -> str:
+    if error_type == "value_error" and field in _SAFE_FIELD_REASONS:
+        return _SAFE_FIELD_REASONS[field]
+    if isinstance(error_type, str):
+        return _SAFE_ERROR_TYPE_REASONS.get(error_type, _DEFAULT_SAFE_REASON)
+    return _DEFAULT_SAFE_REASON
 
 
 def _safe_validation_problems(exc: ValidationError) -> list[str]:
-    # Framework-generated errors embed the raw input value; keep only the
-    # setting name, the reason and the error type.
-    problems = [
-        f"{_setting_name(error.get('loc'))}: {error.get('msg', 'invalid value')} "
-        f"({error.get('type', 'validation_error')})"
-        for error in exc.errors(
-            include_url=False,
-            include_context=False,
-            include_input=False,
+    # Framework-generated errors may embed configuration values in their
+    # message, input and context. Only a trusted setting name and a controlled
+    # reason are surfaced; raw messages, values and context are never
+    # interpolated, and get_settings() raises from None so the original
+    # exception cannot appear in a traceback or log.
+    problems: list[str] = []
+    for error in exc.errors(
+        include_url=False,
+        include_context=False,
+        include_input=False,
+    ):
+        location = error.get("loc")
+        problem = (
+            f"{_setting_name(location)} "
+            f"{_safe_reason(_trusted_field_name(location), error.get('type'))}"
         )
-    ]
-    return problems or ["SETTINGS: invalid configuration (validation_error)"]
+        if problem not in problems:
+            problems.append(problem)
+    return problems or [f"SETTINGS {_DEFAULT_SAFE_REASON}"]
 
 
 _ENV_NAMES = {

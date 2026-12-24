@@ -401,14 +401,14 @@ every deployment and commit.
 | Group | Exact setting names | Production rule |
 | --- | --- | --- |
 | Release identity | `APP_NAME`, `APP_ENV`, `API_VERSION`, `GIT_SHA`, `LOG_LEVEL` | `APP_ENV=production` is an **Owner decision** and is enforced by `infra/docker-compose.prod.yml`. Startup validation (see below) applies only in that environment. Set version and optional SHA to the immutable release. Logging must not reveal request data. |
-| Database | `DATABASE_URL` (or alias `API_DB_DSN`) | **Secret**, backend-only async SQLAlchemy connection string to private PostgreSQL. Never place it in Expo, Vite, `apps/admin`, `app`, `src`, static files, or logs. Local Compose `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` configure only its local DB container; they are not client settings. Startup validation rejects an unset value, the built-in local DSN, placeholders, non-`postgresql+asyncpg` URLs and loopback hosts. |
+| Database | `DATABASE_URL` (or alias `API_DB_DSN`) | **Secret**, backend-only async SQLAlchemy connection string to private PostgreSQL. Never place it in Expo, Vite, `apps/admin`, `app`, `src`, static files, or logs. Local Compose `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` configure only its local DB container; they are not client settings. Startup validation rejects an unset value, the built-in local DSN, placeholders, non-`postgresql+asyncpg` URLs, loopback hosts and malformed, non-numeric, empty, zero or out-of-range ports. |
 | API tokens | `API_JWT_SECRET`, `API_ACCESS_TOKEN_TTL_MINUTES`, `API_REFRESH_TOKEN_TTL_DAYS`, `API_TOKEN_HASH_SECRET`, `API_JWT_ISSUER`, `API_JWT_AUDIENCE` | JWT and token-hash material are distinct **Secrets**. TTL and issuer/audience choices are owner decisions tested in staging. Startup validation requires at least 32 bytes each and rejects development defaults, placeholders, weak values and identical values. |
 | Legacy migration compatibility | `MIGRATION_ACCEPT_SUPABASE_JWT`, `SUPABASE_JWT_SECRET`, `SUPABASE_JWT_ISSUER`, `SUPABASE_JWT_AUDIENCE` | Keep `MIGRATION_ACCEPT_SUPABASE_JWT=false` in production. This disabled migration-only path is not a production runtime dependency; do not provision its signing key. Startup validation rejects an enabled flag. |
 | Auth email | `API_AUTH_CODE_TTL_MINUTES`, `API_EMAIL_ENABLED`, `API_EMAIL_FROM_ADDRESS`, `API_EMAIL_FROM_NAME`, `API_EMAIL_SMTP_HOST`, `API_EMAIL_SMTP_PORT`, `API_EMAIL_SMTP_USERNAME`, `API_EMAIL_SMTP_PASSWORD`, `API_EMAIL_SMTP_STARTTLS`, `API_AUTH_EMAIL_RATE_LIMIT_WINDOW_SECONDS`, `API_AUTH_EMAIL_RATE_LIMIT_MAX_ATTEMPTS`, `API_PUBLIC_APP_BASE_URL` | SMTP username/password are **Secrets**. Other values are owner decisions. Leave email disabled until a reviewed delivery path works. When enabled, startup validation requires host, sender, matching credentials and STARTTLS. |
 | Browser CORS | `API_CORS_ALLOWED_ORIGINS` | **Owner decision**, comma-separated exact browser origins. Do not use a wildcard for credentialed traffic. Startup validation requires a non-empty allowlist of exact HTTPS origins. |
-| Object storage | `API_OBJECT_STORAGE_ENABLED`, `API_OBJECT_STORAGE_ENDPOINT_URL`, `API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL`, `API_OBJECT_STORAGE_REGION`, `API_OBJECT_STORAGE_BUCKET`, `API_OBJECT_STORAGE_ACCESS_KEY_ID`, `API_OBJECT_STORAGE_SECRET_ACCESS_KEY`, `API_OBJECT_STORAGE_PATH_STYLE` | Key ID and secret are **Secrets**. Endpoints/bucket/region are owner decisions. Internal endpoint is API-to-storage; public endpoint is only for client-reachable presigned URLs. When enabled, startup validation requires HTTPS endpoints and complete configuration. |
+| Object storage | `API_OBJECT_STORAGE_ENABLED`, `API_OBJECT_STORAGE_ENDPOINT_URL`, `API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL`, `API_OBJECT_STORAGE_REGION`, `API_OBJECT_STORAGE_BUCKET`, `API_OBJECT_STORAGE_ACCESS_KEY_ID`, `API_OBJECT_STORAGE_SECRET_ACCESS_KEY`, `API_OBJECT_STORAGE_PATH_STYLE` | Key ID and secret are **Secrets**. Endpoints/bucket/region are owner decisions. Internal endpoint is API-to-storage; public endpoint is only for client-reachable presigned URLs. When enabled, startup validation requires HTTPS endpoints with valid ports, complete configuration and a public HTTPS `API_EVENT_IMAGE_PUBLIC_BASE_URL` (no HTTP, loopback, private or development host). |
 | Avatar limits | `API_AVATAR_UPLOAD_URL_TTL_SECONDS`, `API_AVATAR_READ_URL_TTL_SECONDS`, `API_AVATAR_MAX_SIZE_BYTES` | Owner decisions within code limits. Current defaults are 300 seconds and 5 MiB. |
-| Push worker | `API_PUSH_ENABLED`, `API_PUSH_PRODUCTION_SIGNOFF`, `API_PUSH_TOKEN_ENVIRONMENT`, `API_EXPO_PUSH_ACCESS_TOKEN`, `API_EXPO_PUSH_SEND_URL`, `API_EXPO_PUSH_RECEIPTS_URL`, `API_PUSH_POLL_INTERVAL_SECONDS`, `API_PUSH_RECEIPT_DELAY_MINUTES`, `API_PUSH_REQUEST_TIMEOUT_SECONDS` | Keep disabled unless separately approved. The access token is a **Secret**. Production sends require both enabled and explicit signoff. When enabled in production, startup validation requires explicit signoff and HTTPS Expo URLs; the runtime sign-off gate is unchanged. |
+| Push worker | `API_PUSH_ENABLED`, `API_PUSH_PRODUCTION_SIGNOFF`, `API_PUSH_TOKEN_ENVIRONMENT`, `API_EXPO_PUSH_ACCESS_TOKEN`, `API_EXPO_PUSH_SEND_URL`, `API_EXPO_PUSH_RECEIPTS_URL`, `API_PUSH_POLL_INTERVAL_SECONDS`, `API_PUSH_RECEIPT_DELAY_MINUTES`, `API_PUSH_REQUEST_TIMEOUT_SECONDS` | Keep disabled unless separately approved. The access token is a **Secret**. Production sends require both enabled and explicit signoff. Push enabled without signoff does not block startup: sending stays prohibited by the unchanged runtime sign-off gate. With signoff, startup validation requires HTTPS Expo URLs with valid ports and rejects a placeholder access token. |
 | Privacy erasure worker | `API_PRIVACY_ERASURE_WORKER_ENABLED`, `API_PRIVACY_ERASURE_POLL_INTERVAL_SECONDS`, `API_PRIVACY_ERASURE_BATCH_SIZE` | Backend-only. Defaults are disabled, 30 seconds, and 10 requests; code bounds are 1-3600 seconds and 1-100 requests. Enable only on the dedicated worker process after all prerequisites below are present. Do not expose these values to clients. Startup validation enforces the storage, email, notification-encryption and register-prefix prerequisites. |
 | Privacy erasure prerequisites | `API_PRIVACY_ERASURE_FINANCIAL_RETENTION_DAYS`, `API_PRIVACY_ERASURE_NOTIFICATION_KEY_B64`, `API_PRIVACY_ERASURE_NOTIFICATION_KEY_ID`, `API_PRIVACY_ERASURE_NOTIFICATION_DELIVERY_WINDOW_HOURS`, `API_PRIVACY_ERASURE_REGISTER_PREFIX`, email and object-storage settings | Encryption/storage credentials are **Secrets**. A positive owner/legal-approved retention duration is mandatory when finalized financial evidence is found; no production duration is defined by the repository. Missing mandatory configuration fails closed and leaves the account `deletion_pending`. |
 
@@ -427,15 +427,17 @@ file forces `APP_ENV=production` for the backend, migration and
 privacy-erasure services. Local, test and other non-production environments
 are unchanged.
 
-Validation errors contain only setting names and safe reasons. They never
-contain secret values, passwords, tokens, connection strings or other
-configuration values, including in tracebacks and logs; framework-generated
-validation errors are reduced to setting name, reason and error type.
+Validation errors contain only trusted setting names and controlled reasons.
+They never contain secret values, passwords, tokens, connection strings, URLs
+or other configuration values, including in tracebacks and logs: framework-
+generated validation errors are reduced to the setting name and a fixed,
+controlled reason, raw exception messages and validation context are never
+interpolated, and exception chaining is suppressed.
 
 Required production configuration:
 
-- `DATABASE_URL`: an explicit `postgresql+asyncpg` URL with a host and database
-  name on the private database network.
+- `DATABASE_URL`: an explicit `postgresql+asyncpg` URL with a host, a valid
+  port and a database name on the private database network.
 - `API_JWT_SECRET` and `API_TOKEN_HASH_SECRET`: independent secrets of at least
   32 random bytes each. The length and variety checks are a minimum hygiene
   gate and do not prove that a value is random.
@@ -451,20 +453,22 @@ Explicit rejection conditions:
 | Area | Rejected |
 | --- | --- |
 | Signing and hashing secrets | unset, empty, shorter than 32 bytes, built-in development default or other committed local/example value, example placeholder, known weak value, repeated or low-variety value; identical `API_JWT_SECRET` and `API_TOKEN_HASH_SECRET` |
-| Database | unset, empty, built-in local development DSN, placeholder, not a `postgresql+asyncpg` URL with host and database name, loopback host |
+| Database | unset, empty, built-in local development DSN, placeholder, not a `postgresql+asyncpg` URL with host and database name, malformed, non-numeric, empty, zero or out-of-range port, loopback host |
 | Legacy compatibility | `MIGRATION_ACCEPT_SUPABASE_JWT` enabled |
 | CORS | empty allowlist or empty entry; wildcard; HTTP; malformed origin; credentials, path (including a trailing slash), query or fragment; default HTTPS port; non-lowercase host; loopback, private or non-public address; localhost; single-label host; `.local`, `.localhost`, `.internal` or `.test` host |
-| Public URLs | not an absolute HTTPS URL; credentials, query or fragment; loopback host |
+| Public URLs | not an absolute HTTPS URL; credentials, query or fragment; malformed, non-numeric, empty, zero or out-of-range port; loopback host |
 | Email enabled | missing `API_EMAIL_SMTP_HOST` or `API_EMAIL_FROM_ADDRESS`; placeholder or development SMTP host; built-in placeholder sender; only one of SMTP username and password; `API_EMAIL_SMTP_STARTTLS=false` |
-| Object storage enabled | missing or non-HTTPS endpoint or public endpoint; missing region, bucket, event-image bucket, access key id, secret access key or `API_EVENT_IMAGE_PUBLIC_BASE_URL`; placeholder or committed local values |
+| Object storage enabled | missing or non-HTTPS endpoint or public endpoint; endpoint or public endpoint with an invalid port; missing region, bucket, event-image bucket, access key id, secret access key or `API_EVENT_IMAGE_PUBLIC_BASE_URL`; `API_EVENT_IMAGE_PUBLIC_BASE_URL` using HTTP, a loopback host, a private or internal address, or a development host; placeholder or committed local values |
 | Privacy-erasure worker enabled | object storage or email not enabled; missing notification key, key id or explicit delivery window; notification key not valid base64 for exactly 32 bytes or equal to the committed local key; invalid `API_PRIVACY_ERASURE_REGISTER_PREFIX` |
-| Push enabled | `API_PUSH_PRODUCTION_SIGNOFF` not true; non-HTTPS Expo send or receipts URL; placeholder access token |
+| Push enabled with `API_PUSH_PRODUCTION_SIGNOFF=true` | non-HTTPS Expo send or receipts URL; Expo URL with an invalid port; placeholder access token |
 
 The documented `.invalid` bootstrap origins and public URLs stay valid as inert
 placeholders that authorize no real browser origin; they are not public cutover
 values. The conditional financial-retention duration for the privacy-erasure
 worker remains a runtime fail-closed gate, and the runtime push sign-off gate
-in `push_sending_allowed` is unchanged.
+in `push_sending_allowed` is unchanged. Push enabled without
+`API_PUSH_PRODUCTION_SIGNOFF=true` does not block startup: the API, Alembic
+and unrelated workers start, and sending stays prohibited by that gate.
 
 Safe validation commands (owner-only, on the production host; no values are
 printed):

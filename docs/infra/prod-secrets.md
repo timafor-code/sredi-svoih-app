@@ -345,16 +345,19 @@ cannot fall back to local development mode.
 Local, test and other non-production environments are not subject to these
 rules and keep their existing behavior.
 
-Validation errors name only the offending settings and a safe reason. They
-never contain secret values, passwords, tokens, connection strings or other
-configuration values, including in tracebacks and logs; framework-generated
-validation errors are reduced to setting name, reason and error type.
+Validation errors contain only trusted setting names and controlled reasons.
+They never contain secret values, passwords, tokens, connection strings, URLs
+or other configuration values, including in tracebacks and logs: framework-
+generated validation errors are reduced to the setting name and a fixed,
+controlled reason, raw exception messages and validation context are never
+interpolated, and exception chaining is suppressed so the original exception
+cannot appear in a traceback or log.
 
 ### Required production configuration
 
 - `APP_ENV=production`, enforced by the production Compose file.
-- `DATABASE_URL`: an explicit `postgresql+asyncpg` URL with a host and
-  database name that points to the private database.
+- `DATABASE_URL`: an explicit `postgresql+asyncpg` URL with a host, a valid
+  port and a database name that points to the private database.
 - `API_JWT_SECRET` and `API_TOKEN_HASH_SECRET`: independently generated
   secrets of at least 32 random bytes each. The length and variety checks are
   a minimum hygiene gate; they do not prove that a value is random.
@@ -381,7 +384,8 @@ Database and legacy compatibility:
 
 - `DATABASE_URL` is unset, empty, equal to the built-in local development DSN,
   a placeholder, not a `postgresql+asyncpg` URL with a host and database name,
-  or targets a loopback host.
+  has a malformed, non-numeric, empty, zero or out-of-range port, or targets a
+  loopback host.
 - `MIGRATION_ACCEPT_SUPABASE_JWT` is enabled.
 
 CORS and public URLs:
@@ -393,7 +397,8 @@ CORS and public URLs:
   localhost, a single-label host, or a `.local`, `.localhost`, `.internal` or
   `.test` host.
 - `PUBLIC_WEB_BASE_URL` or `API_PUBLIC_APP_BASE_URL` is not an absolute HTTPS
-  URL, contains credentials, a query or a fragment, or targets a loopback host.
+  URL, contains credentials, a query or a fragment, has a malformed,
+  non-numeric, empty, zero or out-of-range port, or targets a loopback host.
 
 The documented `.invalid` bootstrap origins and public URLs
 (`https://admin.example.invalid`, `https://public-web.example.invalid`,
@@ -412,10 +417,12 @@ Enabled integrations:
   `API_EMAIL_SMTP_STARTTLS=false`.
 - `API_OBJECT_STORAGE_ENABLED=true` without HTTPS
   `API_OBJECT_STORAGE_ENDPOINT_URL` and
-  `API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL`; without region, bucket, event-image
-  bucket, access key id, secret access key or
-  `API_EVENT_IMAGE_PUBLIC_BASE_URL`; or with placeholder or committed local
-  values.
+  `API_OBJECT_STORAGE_PUBLIC_ENDPOINT_URL` with valid ports; without region,
+  bucket, event-image bucket, access key id, secret access key or
+  `API_EVENT_IMAGE_PUBLIC_BASE_URL`; with an `API_EVENT_IMAGE_PUBLIC_BASE_URL`
+  that uses HTTP, a loopback host, a private or internal address, or a
+  development host (single-label, `.local`, `.localhost`, `.internal` or
+  `.test`); or with placeholder or committed local values.
 - `API_PRIVACY_ERASURE_WORKER_ENABLED=true` without object storage or email
   enabled; without `API_PRIVACY_ERASURE_NOTIFICATION_KEY_B64` (valid base64 for
   exactly 32 bytes), `API_PRIVACY_ERASURE_NOTIFICATION_KEY_ID` or an explicit
@@ -423,9 +430,12 @@ Enabled integrations:
   local notification key; or with an invalid
   `API_PRIVACY_ERASURE_REGISTER_PREFIX`. The conditional financial-retention
   duration stays a runtime fail-closed gate and is not a startup requirement.
-- `API_PUSH_ENABLED=true` without `API_PUSH_PRODUCTION_SIGNOFF=true`, with a
-  non-HTTPS Expo send or receipts URL, or with a placeholder access token. The
-  existing runtime sign-off gate in `push_sending_allowed` is unchanged.
+- `API_PUSH_ENABLED=true` with `API_PUSH_PRODUCTION_SIGNOFF=true` and a
+  non-HTTPS Expo send or receipts URL, an Expo URL with a malformed,
+  non-numeric, empty, zero or out-of-range port, or a placeholder access token.
+  `API_PUSH_ENABLED=true` without sign-off does not block startup: the API,
+  Alembic and unrelated workers start, and push sending stays prohibited by the
+  unchanged runtime sign-off gate in `push_sending_allowed`.
 
 ### Safe validation commands (owner-only)
 
