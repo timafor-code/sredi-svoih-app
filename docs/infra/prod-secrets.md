@@ -40,7 +40,14 @@ Real production values live only in these owner-managed server files:
 ```text
 infra/env/.env.compose.production
 infra/env/.env.api.production
+infra/env/.env.migrator.production
+infra/env/.env.worker.production
 ```
+
+Each service owns its own file, and each file carries only that service's
+database credential. The API runtime file never carries the bootstrap or the
+migrator credential, the migrator file never carries the runtime credential,
+and the worker file never carries either of them.
 
 They must:
 
@@ -56,6 +63,8 @@ The committed files below are examples only and contain fake placeholders:
 ```text
 infra/env/compose.prod.env.example
 infra/env/api.prod.env.example
+infra/env/migrator.prod.env.example
+infra/env/worker.prod.env.example
 ```
 
 ## 1. Sync the approved production commit
@@ -79,11 +88,15 @@ unexpected. Do not discard server changes merely to make the checkout clean.
 
 ```bash
 cd /opt/sredi-svoih-app
-git check-ignore -v infra/env/.env.compose.production infra/env/.env.api.production
+git check-ignore -v \
+  infra/env/.env.compose.production \
+  infra/env/.env.api.production \
+  infra/env/.env.migrator.production \
+  infra/env/.env.worker.production
 ```
 
-Both paths must be reported as ignored. Do not create real secret files until
-this check succeeds.
+All four paths must be reported as ignored. Do not create real secret files
+until this check succeeds.
 
 ## 3. Generate independent bootstrap secrets without printing them
 
@@ -96,13 +109,18 @@ umask 077
 POSTGRES_PASSWORD="$(openssl rand -hex 32)"
 API_JWT_SECRET="$(openssl rand -hex 32)"
 API_TOKEN_HASH_SECRET="$(openssl rand -hex 32)"
+API_MIGRATOR_DB_PASSWORD="$(openssl rand -hex 32)"
+API_RUNTIME_DB_PASSWORD="$(openssl rand -hex 32)"
+API_ERASURE_DB_PASSWORD="$(openssl rand -hex 32)"
+API_BACKUP_DB_PASSWORD="$(openssl rand -hex 32)"
 GIT_SHA="$(git rev-parse HEAD)"
 ```
 
 Requirements:
 
-- `POSTGRES_PASSWORD`, `API_JWT_SECRET`, and `API_TOKEN_HASH_SECRET` must be
-  independently generated;
+- every generated value above must be independently generated; the four
+  database role passwords are four different values and none of them may
+  reuse `POSTGRES_PASSWORD` or any application secret;
 - never reuse one value for another purpose;
 - do not run `echo`, `printf`, `env`, `set`, or another command that prints the
   values;
@@ -116,18 +134,30 @@ cd /opt/sredi-svoih-app
 cat > infra/env/.env.compose.production <<EOF
 SREDI_API_IMAGE=sredi-svoih-api:${GIT_SHA}
 API_ENV_FILE=./env/.env.api.production
+MIGRATE_ENV_FILE=./env/.env.migrator.production
+PRIVACY_WORKER_ENV_FILE=./env/.env.worker.production
 POSTGRES_DB=sredi_api
 POSTGRES_USER=sredi_api
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+API_MIGRATOR_DB_PASSWORD=${API_MIGRATOR_DB_PASSWORD}
+API_RUNTIME_DB_PASSWORD=${API_RUNTIME_DB_PASSWORD}
+API_ERASURE_DB_PASSWORD=${API_ERASURE_DB_PASSWORD}
+API_BACKUP_DB_PASSWORD=${API_BACKUP_DB_PASSWORD}
 EOF
 chmod 600 infra/env/.env.compose.production
 ```
 
-`POSTGRES_PASSWORD` in this file must be the same password used inside the API
-`DATABASE_URL` below. It is the only deliberate duplication between the two
-runtime files.
+`POSTGRES_USER` and `POSTGRES_PASSWORD` are the administrative database
+role. They are used by the one-shot `bootstrap` profile only and are never
+injected into the API runtime, the migrator or the privacy-erasure worker.
 
-## 5. Create the API production environment file
+The four role passwords are used by the one-shot bootstrap step to create the
+migrator, runtime, erasure-worker and backup roles. The same values appear
+inside the matching `API_DB_DSN` or `DATABASE_URL` of the owner-managed
+service files, so each role password appears in exactly two owner-managed
+files. No service file contains the password of another role.
+
+## 5. Create the API, migrator and privacy-erasure worker environment files
 
 The first controlled start keeps optional external dependencies disabled. The
 `.invalid` public/client URLs below are deliberate bootstrap placeholders: they
@@ -144,7 +174,7 @@ API_VERSION=0.1.0
 GIT_SHA=${GIT_SHA}
 LOG_LEVEL=INFO
 
-DATABASE_URL=postgresql+asyncpg://sredi_api:${POSTGRES_PASSWORD}@api_postgres:5432/sredi_api
+DATABASE_URL=postgresql+asyncpg://sredi_api_runtime:${API_RUNTIME_DB_PASSWORD}@api_postgres:5432/sredi_api
 API_JWT_SECRET=${API_JWT_SECRET}
 API_TOKEN_HASH_SECRET=${API_TOKEN_HASH_SECRET}
 API_JWT_ISSUER=sredi-svoih-api
@@ -174,6 +204,11 @@ EOF
 chmod 600 infra/env/.env.api.production
 ```
 
+The API runtime connects with the least-privilege runtime role. The runtime
+role cannot create or alter database objects, create roles, read the
+privacy-erasure evidence tables or read `alembic_version`. The bootstrap and
+migrator credentials never appear in this file.
+
 The placeholder object-storage region is inert while
 `API_OBJECT_STORAGE_ENABLED=false`; replace it with the provider's real region
 when S3 is approved.
@@ -182,11 +217,81 @@ The `.invalid` origins and public URLs above remain accepted by the startup
 validation in section 12: they are deliberately inert bootstrap placeholders
 that authorize no real browser origin. They are not public cutover values.
 
-After both files have been written, remove the secrets from the interactive
-shell variables:
+The migrator and the privacy-erasure worker have their own environment files
+so that no service ever receives another service's database credential. Each
+file carries the same backend-only application contract, because the same
+fail-closed production validation applies to them, and each file carries its
+own database URL in `API_DB_DSN`.
+
+```bash
+cd /opt/sredi-svoih-app
+umask 077
+cat > infra/env/.env.migrator.production <<EOF
+APP_NAME=sredi-svoih-api
+APP_ENV=production
+API_VERSION=0.1.0
+GIT_SHA=${GIT_SHA}
+LOG_LEVEL=INFO
+
+API_DB_DSN=postgresql+asyncpg://sredi_api_migrator:${API_MIGRATOR_DB_PASSWORD}@api_postgres:5432/sredi_api
+
+API_JWT_SECRET=${API_JWT_SECRET}
+API_TOKEN_HASH_SECRET=${API_TOKEN_HASH_SECRET}
+API_JWT_ISSUER=sredi-svoih-api
+API_JWT_AUDIENCE=sredi-svoih-app
+MIGRATION_ACCEPT_SUPABASE_JWT=false
+
+API_EMAIL_ENABLED=false
+API_CORS_ALLOWED_ORIGINS=https://admin.example.invalid,https://public-web.example.invalid
+PUBLIC_WEB_BASE_URL=https://public-web.example.invalid
+API_PUBLIC_APP_BASE_URL=https://public-app.example.invalid
+
+API_OBJECT_STORAGE_ENABLED=false
+API_PUSH_ENABLED=false
+API_PUSH_PRODUCTION_SIGNOFF=false
+API_PRIVACY_ERASURE_WORKER_ENABLED=false
+EOF
+
+cat > infra/env/.env.worker.production <<EOF
+APP_NAME=sredi-svoih-api
+APP_ENV=production
+API_VERSION=0.1.0
+GIT_SHA=${GIT_SHA}
+LOG_LEVEL=INFO
+
+API_DB_DSN=postgresql+asyncpg://sredi_api_erasure:${API_ERASURE_DB_PASSWORD}@api_postgres:5432/sredi_api
+
+API_JWT_SECRET=${API_JWT_SECRET}
+API_TOKEN_HASH_SECRET=${API_TOKEN_HASH_SECRET}
+API_JWT_ISSUER=sredi-svoih-api
+API_JWT_AUDIENCE=sredi-svoih-app
+MIGRATION_ACCEPT_SUPABASE_JWT=false
+
+API_EMAIL_ENABLED=false
+API_CORS_ALLOWED_ORIGINS=https://admin.example.invalid,https://public-web.example.invalid
+PUBLIC_WEB_BASE_URL=https://public-web.example.invalid
+API_PUBLIC_APP_BASE_URL=https://public-app.example.invalid
+
+API_OBJECT_STORAGE_ENABLED=false
+API_PUSH_ENABLED=false
+API_PUSH_PRODUCTION_SIGNOFF=false
+API_PRIVACY_ERASURE_WORKER_ENABLED=false
+EOF
+
+chmod 600 infra/env/.env.migrator.production infra/env/.env.worker.production
+```
+
+Neither file may define `DATABASE_URL`. `DATABASE_URL` takes precedence over
+`API_DB_DSN`, so a stray `DATABASE_URL` in either file would silently
+downgrade that service to the runtime credential.
+
+After all four files have been written, remove the secrets from the
+interactive shell variables:
 
 ```bash
 unset POSTGRES_PASSWORD API_JWT_SECRET API_TOKEN_HASH_SECRET GIT_SHA
+unset API_MIGRATOR_DB_PASSWORD API_RUNTIME_DB_PASSWORD
+unset API_ERASURE_DB_PASSWORD API_BACKUP_DB_PASSWORD
 ```
 
 ## 6. Verify permissions and Git isolation
@@ -195,9 +300,17 @@ Do not display file contents.
 
 ```bash
 cd /opt/sredi-svoih-app
-stat -c '%a %U:%G %n' infra/env/.env.compose.production infra/env/.env.api.production
+stat -c '%a %U:%G %n' \
+  infra/env/.env.compose.production \
+  infra/env/.env.api.production \
+  infra/env/.env.migrator.production \
+  infra/env/.env.worker.production
 git status --short
-git check-ignore -v infra/env/.env.compose.production infra/env/.env.api.production
+git check-ignore -v \
+  infra/env/.env.compose.production \
+  infra/env/.env.api.production \
+  infra/env/.env.migrator.production \
+  infra/env/.env.worker.production
 ```
 
 Expected security properties:
