@@ -22,6 +22,9 @@ Related runbooks:
 
 - [PostgreSQL backup and restore](postgres-backup-restore.md) defines the
   restore test that must succeed before a backup is trusted.
+- [PostgreSQL role cutover](postgres-role-cutover.md) defines the owner-run
+  procedure that moves an existing deployment onto the least-privilege role
+  split and rotates the administrative database credential.
 - [Incident response](incident-response.md) governs containment, evidence, and
   recovery decisions.
 
@@ -102,6 +105,18 @@ The migration service is behind the `migration` profile and runs only when the
 owner explicitly targets `api_migrate`. The privacy-erasure worker is behind
 the `privacy-erasure` profile and remains disabled in the committed production
 environment example. No push worker, MinIO, or Mailpit service is included.
+
+Each service reads its own owner-managed environment file: `API_ENV_FILE` for
+the FastAPI runtime, `MIGRATE_ENV_FILE` for the migrator and
+`PRIVACY_WORKER_ENV_FILE` for the privacy-erasure worker. Each file carries
+only that service's database credential, so the administrative and migrator
+credentials never reach the steady-state API runtime. The one-shot
+`api_postgres_roles` service sits behind the `bootstrap` profile, creates the
+separate roles and transfers the application schema to the migrator role, and
+is never part of the steady-state topology. The canonical privilege matrix
+lives in `apps/api/app/db/privileges.py` and is applied by the migrator
+service after every migration, so objects created by a later migration stay
+fail-closed until the matrix is updated in the same change.
 
 The shared `x-api-service` anchor also sets `APP_ENV: production` for
 `api_backend`, `api_migrate` and `api_privacy_erasure_worker`. Compose gives
@@ -647,19 +662,52 @@ infrastructure. Run them only after owner approval and secret injection.
    last successful restore-test result. Host disk snapshots are an additional
    recovery layer, not a replacement for the PostgreSQL logical backup and
    restore procedure.
-5. **Run Alembic once from the approved image.** `apps/api/alembic/env.py`
-   reads API settings; the owner-controlled one-shot command is:
+5. **Create the separate database roles, then run Alembic once from the
+   approved image.** On a deployment that does not yet use the role split, the
+   owner creates the roles first with the one-shot bootstrap service, using
+   the administrative credential and nothing else:
 
    ```bash
    docker compose \
      --env-file infra/env/.env.compose.production \
      -f infra/docker-compose.prod.yml \
-     run --rm api_migrate
+     --profile bootstrap run --rm api_postgres_roles
    ```
 
-   Run it before API promotion. The profile prevents migration execution as
-   part of normal API startup. Do not run concurrent migration jobs, automatic
-   downgrades, or production migrations from a developer workstation.
+   Then run the migration service, which applies the schema and reapplies the
+   privilege matrix:
+
+   ```bash
+   docker compose \
+     --env-file infra/env/.env.compose.production \
+     -f infra/docker-compose.prod.yml \
+     --profile migration run --rm api_migrate
+   ```
+
+   `apps/api/alembic/env.py` reads API settings; the migrator service reads
+   its own `API_DB_DSN`. Run it before API promotion. The profile prevents
+   migration execution as part of normal API startup. Do not run concurrent
+   migration jobs, automatic downgrades, or production migrations from a
+   developer workstation. The role split, the ownership transfer and the
+   credential rotation are owner-operated procedures described in
+   [the role cutover runbook](postgres-role-cutover.md).
+
+   The migrator service applies the privilege matrix after the migration. The
+   read-only verification is a separate step and it exits with a nonzero
+   status when the live database does not match the matrix:
+
+   ```bash
+   docker compose \
+     --env-file infra/env/.env.compose.production \
+     -f infra/docker-compose.prod.yml \
+     --profile migration run --rm api_migrate \
+     python -m app.db.privileges --verify
+   ```
+
+   A nonzero exit means a role is missing, an effective privilege differs
+   from the matrix, an attribute is wrong, a role is a member of another
+   role, an ownership does not match, a forbidden privilege is present or the
+   backup matrix does not cover a table. Stop the release and resolve it.
 6. **Deploy private API instance(s), with the erasure worker disabled.** Start
    the approved image with injected settings; expose port 8000 only to
    proxy/private network; configure TLS and proxy rules before public traffic.
@@ -729,7 +777,10 @@ dedicated worker.
 - [ ] Production environment, exact CORS, private endpoints, release identity,
   and disabled compatibility bridge are reviewed without printing secrets.
 - [ ] Owner-only fail-closed configuration validation reports
-  `production configuration OK` for this exact release.
+  `production configuration OK` for that exact release.
+- [ ] The database role split matches the intended privilege matrix and the
+  administrative credential is not present in any steady-state service
+  environment; see [the role cutover runbook](postgres-role-cutover.md).
 - [ ] First instance passes public health/version and Alembic state is checked
   separately.
 - [ ] Start with an owner-approved canary. Monitor safe status/latency,

@@ -5,8 +5,6 @@ x-api-service: &api-service
   build:
     context: ../apps/api
     dockerfile: Dockerfile
-  env_file:
-    - "${API_ENV_FILE:?Set API_ENV_FILE to the owner-managed production API env file}"
   environment:
     # Enforced for the backend, migration and privacy-erasure services: the
     # production topology must never fall back to local development mode, even
@@ -35,8 +33,44 @@ services:
     networks:
       - api_database
 
+  api_postgres_roles:
+    # One-shot administrative step. It creates the migrator, runtime, erasure
+    # and backup roles, hands the application schema to the migrator role and
+    # revokes the database-level PUBLIC defaults. It is never part of the
+    # steady-state topology and it never receives an application credential.
+    image: "${SREDI_API_IMAGE:?Set SREDI_API_IMAGE to the approved immutable API image}"
+    build:
+      context: ../apps/api
+      dockerfile: Dockerfile
+    profiles: ["bootstrap"]
+    command: ["python", "-m", "app.db.privileges", "--bootstrap"]
+    environment:
+      # The bootstrap connection is the existing administrative database role.
+      # It is used only by this one-shot service. The connection parts are
+      # passed separately so that no password is embedded in a connection URL
+      # and so that a generated password may contain reserved URL characters.
+      API_PRIVILEGES_HOST: api_postgres
+      API_PRIVILEGES_PORT: "5432"
+      API_PRIVILEGES_DATABASE: "${POSTGRES_DB:?Set POSTGRES_DB}"
+      API_PRIVILEGES_USER: "${POSTGRES_USER:?Set POSTGRES_USER}"
+      API_PRIVILEGES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+      API_PRIVILEGES_MIGRATOR_PASSWORD: "${API_MIGRATOR_DB_PASSWORD:?Set API_MIGRATOR_DB_PASSWORD}"
+      API_PRIVILEGES_RUNTIME_PASSWORD: "${API_RUNTIME_DB_PASSWORD:?Set API_RUNTIME_DB_PASSWORD}"
+      API_PRIVILEGES_ERASURE_PASSWORD: "${API_ERASURE_DB_PASSWORD:?Set API_ERASURE_DB_PASSWORD}"
+      API_PRIVILEGES_BACKUP_PASSWORD: "${API_BACKUP_DB_PASSWORD:?Set API_BACKUP_DB_PASSWORD}"
+    depends_on:
+      api_postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - api_database
+
   api_backend:
     <<: *api-service
+    env_file:
+      # The steady-state API runtime receives only its own runtime-role
+      # credential. It never receives the bootstrap or migrator credential.
+      - "${API_ENV_FILE:?Set API_ENV_FILE to the owner-managed production API env file}"
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -62,7 +96,11 @@ services:
   api_migrate:
     <<: *api-service
     profiles: ["migration"]
-    command: ["alembic", "upgrade", "head"]
+    env_file:
+      # The migrator credential is used for Alembic and for applying the
+      # privilege matrix. It is never injected into the API runtime.
+      - "${MIGRATE_ENV_FILE:?Set MIGRATE_ENV_FILE to the owner-managed production migrator env file}"
+    command: ["sh", "-c", "alembic upgrade head && python -m app.db.privileges --apply"]
     depends_on:
       api_postgres:
         condition: service_healthy
@@ -73,6 +111,10 @@ services:
   api_privacy_erasure_worker:
     <<: *api-service
     profiles: ["privacy-erasure"]
+    env_file:
+      # The erasure worker uses its own worker-role credential and never
+      # receives the runtime or migrator credential.
+      - "${PRIVACY_WORKER_ENV_FILE:?Set PRIVACY_WORKER_ENV_FILE to the owner-managed production privacy-erasure worker env file}"
     command: ["python", "-m", "app.workers.privacy_erasure"]
     depends_on:
       api_postgres:
