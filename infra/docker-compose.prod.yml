@@ -46,8 +46,14 @@ services:
     command: ["python", "-m", "app.db.privileges", "--bootstrap"]
     environment:
       # The bootstrap connection is the existing administrative database role.
-      # It is used only by this one-shot service.
-      API_PRIVILEGES_DSN: "postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@api_postgres:5432/${POSTGRES_DB}"
+      # It is used only by this one-shot service. The connection parts are
+      # passed separately so that no password is embedded in a connection URL
+      # and so that a generated password may contain reserved URL characters.
+      API_PRIVILEGES_HOST: api_postgres
+      API_PRIVILEGES_PORT: "5432"
+      API_PRIVILEGES_DATABASE: "${POSTGRES_DB:?Set POSTGRES_DB}"
+      API_PRIVILEGES_USER: "${POSTGRES_USER:?Set POSTGRES_USER}"
+      API_PRIVILEGES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
       API_PRIVILEGES_MIGRATOR_PASSWORD: "${API_MIGRATOR_DB_PASSWORD:?Set API_MIGRATOR_DB_PASSWORD}"
       API_PRIVILEGES_RUNTIME_PASSWORD: "${API_RUNTIME_DB_PASSWORD:?Set API_RUNTIME_DB_PASSWORD}"
       API_PRIVILEGES_ERASURE_PASSWORD: "${API_ERASURE_DB_PASSWORD:?Set API_ERASURE_DB_PASSWORD}"

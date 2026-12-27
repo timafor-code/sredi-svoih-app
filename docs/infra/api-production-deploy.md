@@ -691,6 +691,23 @@ infrastructure. Run them only after owner approval and secret injection.
    developer workstation. The role split, the ownership transfer and the
    credential rotation are owner-operated procedures described in
    [the role cutover runbook](postgres-role-cutover.md).
+
+   The migrator service applies the privilege matrix after the migration. The
+   read-only verification is a separate step and it exits with a nonzero
+   status when the live database does not match the matrix:
+
+   ```bash
+   docker compose \
+     --env-file infra/env/.env.compose.production \
+     -f infra/docker-compose.prod.yml \
+     --profile migration run --rm api_migrate \
+     python -m app.db.privileges --verify
+   ```
+
+   A nonzero exit means a role is missing, an effective privilege differs
+   from the matrix, an attribute is wrong, a role is a member of another
+   role, an ownership does not match, a forbidden privilege is present or the
+   backup matrix does not cover a table. Stop the release and resolve it.
 6. **Deploy private API instance(s), with the erasure worker disabled.** Start
    the approved image with injected settings; expose port 8000 only to
    proxy/private network; configure TLS and proxy rules before public traffic.

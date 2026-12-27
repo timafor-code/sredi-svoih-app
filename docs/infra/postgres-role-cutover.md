@@ -48,6 +48,30 @@ host.
   by the same code in the cutover and in the automated tests.
 - The privilege tool is a module of the API image:
   `python -m app.db.privileges --bootstrap | --apply | --verify`.
+- The matrix contains column-level grants where a table-level grant would be
+  broader than the workflow allows. The admin audit entry is written with an
+  INSERT that returns the generated identifier and timestamp, and PostgreSQL
+  requires the SELECT privilege on the columns a statement returns, so the
+  runtime role holds SELECT on exactly those two columns and no table-level
+  SELECT on that table at all.
+- A DELETE needs the SELECT privilege on the columns it reads in its WHERE
+  clause. The privacy-erasure worker deletes prayer activity, push
+  notification and synced contact rows by owner, so it holds SELECT on the
+  owner column only. It can remove a prayer row but can never read what was
+  prayed.
+- The bootstrap step transfers the ownership of the application tables, the
+  Alembic revision table and the application functions to the migrator role.
+  Functions installed by an extension keep their extension ownership, and
+  objects outside the canonical application table list are left untouched.
+- The verify step exits with a nonzero status when a role is missing, an
+  effective privilege differs from the matrix, a role attribute is wrong, a
+  role is a member of another role or can assume an administrative role, an
+  ownership does not match, a forbidden privilege or a grant option is
+  present, or the backup matrix does not cover a table.
+- The bootstrap connection can be assembled from discrete parts
+  (`API_PRIVILEGES_HOST`, `_PORT`, `_DATABASE`, `_USER`,
+  `_PASSWORD`). The password is percent-encoded when the connection URL is
+  built, so a generated password may contain reserved URL characters.
 - The tool never reads `DATABASE_URL`. It uses `API_PRIVILEGES_DSN` when it
   is set and otherwise falls back to `API_DB_DSN`, so the steady-state API
   runtime credential can never be used to change privileges.
@@ -192,9 +216,14 @@ part of the steady-state topology.
 
    The step is idempotent. It creates the four roles, sets their attributes
    and passwords, hands the `public` schema to the migrator role, transfers
-   the ownership of every existing table, sequence and function in the
-   application schema to the migrator role, and revokes the database-level
-   `PUBLIC` defaults.
+   the ownership of the canonical application tables, the Alembic revision
+   table and the application functions to the migrator role, and revokes the
+   database-level `PUBLIC` defaults. Functions installed by an extension and
+   objects outside the canonical application table list are not touched.
+
+   The step never revokes a membership and never removes an unrelated role.
+   An unexpected membership is reported by the verify step and has to be
+   resolved by the owner.
 
    If the step reports that a statement was refused, do not work around it.
    The refusal names the statement that the database rejected; the owner
@@ -272,6 +301,12 @@ Fill in the real values without printing them:
 - neither file may define `DATABASE_URL`. `DATABASE_URL` takes precedence
   over `API_DB_DSN`, so a stray `DATABASE_URL` in either file would
   silently downgrade that service to the runtime credential.
+
+The committed Compose file carries the connection parts of the
+administrative role separately and never embeds a password in a connection
+URL. The rendered Compose configuration still contains the resolved
+environment values, so validate it with `config --quiet` and never paste a
+rendered configuration into a ticket, a chat or a log.
 
 Point the Compose env file at the two new files:
 
@@ -372,6 +407,9 @@ sudo docker compose \
   python -m app.db.privileges --verify
 ```
 
+The report exits with a nonzero status when anything below does not hold.
+Treat a nonzero exit as a failed gate, not as information.
+
 Verify, read-only:
 
 - `sredi_api_runtime` has no privilege on
@@ -441,3 +479,11 @@ The cutover is reversible, and it is reversible without touching data.
   matrix change that grants access on it must land in the same change. If
   the matrix is not updated, the new table is unreachable for the service
   roles and the application fails closed.
+- **A locking read needs the update privilege.** PostgreSQL requires the
+  `UPDATE` privilege for `SELECT ... FOR UPDATE`, so the runtime role
+  holds `UPDATE` on the community row it locks and on the rows it locks
+  during an import or a contact deletion. The matrix grants it explicitly.
+- **A returned column needs the select privilege.** An INSERT that returns a
+  generated column needs the SELECT privilege on that column. The runtime
+  role holds SELECT on the returned audit columns only, and the audit table
+  stays unreadable for the runtime role as a whole.

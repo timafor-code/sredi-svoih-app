@@ -285,6 +285,13 @@ Neither file may define `DATABASE_URL`. `DATABASE_URL` takes precedence over
 `API_DB_DSN`, so a stray `DATABASE_URL` in either file would silently
 downgrade that service to the runtime credential.
 
+A password that contains reserved URL characters must be percent-encoded
+inside a connection URL. The generated values are hexadecimal and need no
+encoding, but a rotated or operator-chosen password can contain characters
+such as `@`, `:` or `/`. The one-shot bootstrap service is not affected:
+it receives the connection parts separately and the privilege tool encodes
+the password itself.
+
 After all four files have been written, remove the secrets from the
 interactive shell variables:
 
