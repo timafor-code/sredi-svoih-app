@@ -1486,10 +1486,35 @@ class DatabaseRoleBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(fingerprint)
                 self.assertIsNotNone(revision)
 
+                # The source database carries the privilege matrix before the
+                # dump is taken, so the backup role reads it with exactly the
+                # privileges a real backup identity would have.
+                source_bootstrapped = _run_privilege_tool(
+                    ["--bootstrap"],
+                    _admin_dsn(_DISPOSABLE_DATABASE),
+                )
+                self.assertEqual(
+                    source_bootstrapped.returncode,
+                    0,
+                    source_bootstrapped.stdout[-2000:]
+                    + source_bootstrapped.stderr[-2000:],
+                )
+                source_applied = _run_privilege_tool(
+                    ["--apply"],
+                    _role_dsn(
+                        ROLE_MIGRATOR, _TEST_ROLE_PASSWORD, _DISPOSABLE_DATABASE
+                    ),
+                )
+                self.assertEqual(
+                    source_applied.returncode,
+                    0,
+                    source_applied.stdout[-2000:] + source_applied.stderr[-2000:],
+                )
+
                 async with _admin_connection() as connection:
                     await _run_server_program(
                         connection,
-                        f"PGUSER={ROLE_MIGRATOR} pg_dump --format=custom "
+                        f"PGUSER={ROLE_BACKUP} pg_dump --format=custom "
                         f"--no-owner --no-privileges --file={dump_path} "
                         f"--dbname={_DISPOSABLE_DATABASE}",
                     )
@@ -1522,6 +1547,31 @@ class DatabaseRoleBoundaryTests(unittest.IsolatedAsyncioTestCase):
                     0,
                     applied.stdout[-2000:] + applied.stderr[-2000:],
                 )
+
+                async with _role_connection(
+                    ROLE_MIGRATOR, database=_RESTORE_DATABASE
+                ) as connection:
+                    restored_reports = await (
+                        privileges.effective_privilege_report(connection)
+                    )
+                async with _role_connection(
+                    ROLE_MIGRATOR, database=_DISPOSABLE_DATABASE
+                ) as connection:
+                    source_reports = await (
+                        privileges.effective_privilege_report(connection)
+                    )
+                for role in privileges.ALL_ROLES:
+                    with self.subTest(role=role):
+                        self.assertEqual(
+                            sorted(restored_reports[role].table_privileges.items()),
+                            sorted(source_reports[role].table_privileges.items()),
+                        )
+                        self.assertEqual(
+                            sorted(
+                                restored_reports[role].column_privileges.items()
+                            ),
+                            sorted(source_reports[role].column_privileges.items()),
+                        )
 
                 async with _role_connection(
                     ROLE_MIGRATOR, database=_RESTORE_DATABASE
@@ -1632,6 +1682,96 @@ class DatabaseRoleBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 0,
                 applied.stdout[-2000:] + applied.stderr[-2000:],
             )
+
+    async def _restore_privilege_matrix(self) -> None:
+        applied = _run_privilege_tool(
+            ["--apply"],
+            _role_dsn(ROLE_MIGRATOR, _TEST_ROLE_PASSWORD),
+        )
+        self.assertEqual(
+            applied.returncode,
+            0,
+            applied.stdout[-2000:] + applied.stderr[-2000:],
+        )
+
+    async def test_verify_reports_a_missing_column_grant(self) -> None:
+        async with _admin_connection() as connection:
+            await connection.execute(
+                text(
+                    "REVOKE SELECT (id) ON admin_event_audit_entries "
+                    f"FROM {ROLE_RUNTIME}"
+                )
+            )
+        try:
+            verified = _run_privilege_tool(
+                ["--verify"],
+                _role_dsn(ROLE_MIGRATOR, _TEST_ROLE_PASSWORD),
+            )
+            self.assertNotEqual(verified.returncode, 0)
+            self.assertIn("column", verified.stderr)
+            self.assertIn("admin_event_audit_entries.id", verified.stderr)
+        finally:
+            await self._restore_privilege_matrix()
+
+    async def test_verify_reports_a_public_column_grant(self) -> None:
+        async with _admin_connection() as connection:
+            await connection.execute(
+                text(
+                    "GRANT SELECT (id) ON admin_event_audit_entries TO PUBLIC"
+                )
+            )
+        try:
+            verified = _run_privilege_tool(
+                ["--verify"],
+                _role_dsn(ROLE_MIGRATOR, _TEST_ROLE_PASSWORD),
+            )
+            self.assertNotEqual(verified.returncode, 0)
+            self.assertIn("PUBLIC", verified.stderr)
+        finally:
+            async with _admin_connection() as connection:
+                await connection.execute(
+                    text(
+                        "REVOKE SELECT (id) ON admin_event_audit_entries FROM PUBLIC"
+                    )
+                )
+            await self._restore_privilege_matrix()
+
+    async def test_verify_reports_a_column_grant_option(self) -> None:
+        async with _admin_connection() as connection:
+            await connection.execute(
+                text(
+                    "GRANT SELECT (id) ON admin_event_audit_entries "
+                    f"TO {ROLE_RUNTIME} WITH GRANT OPTION"
+                )
+            )
+        try:
+            verified = _run_privilege_tool(
+                ["--verify"],
+                _role_dsn(ROLE_MIGRATOR, _TEST_ROLE_PASSWORD),
+            )
+            self.assertNotEqual(verified.returncode, 0)
+            self.assertIn("grant option", verified.stderr)
+        finally:
+            await self._restore_privilege_matrix()
+
+    async def test_verify_reports_a_wrong_role_attribute(self) -> None:
+        async with _admin_connection() as connection:
+            await connection.execute(
+                text(f"ALTER ROLE {ROLE_MIGRATOR} CREATEROLE")
+            )
+        try:
+            verified = _run_privilege_tool(
+                ["--verify"],
+                _role_dsn(ROLE_MIGRATOR, _TEST_ROLE_PASSWORD),
+            )
+            self.assertNotEqual(verified.returncode, 0)
+            self.assertIn("create roles", verified.stderr)
+        finally:
+            async with _admin_connection() as connection:
+                await connection.execute(
+                    text(f"ALTER ROLE {ROLE_MIGRATOR} NOCREATEROLE")
+                )
+            await self._restore_privilege_matrix()
 
     async def test_credential_cutover_rehearsal_is_reversible(self) -> None:
         async with _admin_connection() as connection:

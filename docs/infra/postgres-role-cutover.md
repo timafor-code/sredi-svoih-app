@@ -67,7 +67,13 @@ host.
   effective privilege differs from the matrix, a role attribute is wrong, a
   role is a member of another role or can assume an administrative role, an
   ownership does not match, a forbidden privilege or a grant option is
-  present, or the backup matrix does not cover a table.
+  present, a column is granted to PUBLIC, or the backup matrix does not
+  cover a table.
+- The column grants are compared in both directions: a missing required
+  column grant and an unexpected extra column grant are both reported, and a
+  column grant option is reported as well as a column grant to PUBLIC.
+- Every role attribute is checked against its definition, the migrator
+  included, and a role that may not log in is reported as well.
 - The bootstrap connection can be assembled from discrete parts
   (`API_PRIVILEGES_HOST`, `_PORT`, `_DATABASE`, `_USER`,
   `_PASSWORD`). The password is percent-encoded when the connection URL is
@@ -425,6 +431,9 @@ Verify, read-only:
 - `sredi_api_erasure` can write the erasure evidence tables and cannot
   reach the rest of the runtime surface;
 - `sredi_api_backup` can read every application table and cannot write;
+- the logical backup is taken with the backup identity and restored with the
+  migrator identity, and the restored database carries the same effective
+  privileges as the source;
 - no service role is a member of another role, and none of them is a
   superuser;
 - the bootstrap and migrator credentials do not appear in any steady-state

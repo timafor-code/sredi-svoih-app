@@ -665,10 +665,11 @@ def _column_grant_statement(
 async def _existing_column_privileges(
     connection: AsyncConnection,
     role: str,
-) -> list[tuple[str, str, str]]:
+) -> list[tuple[str, str, str, bool]]:
+    """Return the column grants of a role with their grant option state."""
     rows = await connection.execute(
         text(
-            "SELECT c.relname, a.attname, x.privilege_type "
+            "SELECT c.relname, a.attname, x.privilege_type, x.is_grantable "
             "FROM pg_catalog.pg_attribute a "
             "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
             "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
@@ -681,7 +682,13 @@ async def _existing_column_privileges(
         {"schema": APPLICATION_SCHEMA, "role": role},
     )
     return [
-        (_as_text(row[0]), _as_text(row[1]), _as_text(row[2])) for row in rows.all()
+        (
+            _as_text(row[0]),
+            _as_text(row[1]),
+            _as_text(row[2]),
+            bool(row[3]),
+        )
+        for row in rows.all()
     ]
 
 
@@ -792,8 +799,8 @@ async def apply_privilege_matrix(connection: AsyncConnection) -> dict[str, int]:
             for column in columns:
                 _validate_identifier(column, "column name")
             expected_by_table[table] = dict(columns)
-        for table_name, column, privilege in await _existing_column_privileges(
-            connection, role
+        for table_name, column, privilege, is_grantable in (
+            await _existing_column_privileges(connection, role)
         ):
             expected = expected_by_table.get(table_name, {}).get(
                 column, frozenset()
@@ -802,6 +809,14 @@ async def apply_privilege_matrix(connection: AsyncConnection) -> dict[str, int]:
                 await _execute(
                     connection,
                     f"REVOKE {privilege} ({column}) ON TABLE "
+                    f"{APPLICATION_SCHEMA}.{table_name} FROM {role}",
+                )
+            elif is_grantable:
+                # The matrix never carries a grant option, so an inherited
+                # one is removed before the grant is reissued.
+                await _execute(
+                    connection,
+                    f"REVOKE GRANT OPTION FOR {privilege} ({column}) ON TABLE "
                     f"{APPLICATION_SCHEMA}.{table_name} FROM {role}",
                 )
         for table, columns in sorted(matrix.items()):
@@ -845,12 +860,15 @@ class RoleReport:
     inherit: bool = False
     bypass_rls: bool = False
     replication: bool = False
+    can_login: bool = False
     memberships: list[str] = field(default_factory=list)
     escalation_paths: list[str] = field(default_factory=list)
     table_privileges: dict[str, list[str]] = field(default_factory=dict)
     column_privileges: dict[str, list[str]] = field(default_factory=dict)
     forbidden_privileges: list[str] = field(default_factory=list)
     grant_options: list[str] = field(default_factory=list)
+    public_column_privileges: list[str] = field(default_factory=list)
+    column_grant_options: list[str] = field(default_factory=list)
     schema_privileges: list[str] = field(default_factory=list)
     database_privileges: list[str] = field(default_factory=list)
     owned_objects: list[str] = field(default_factory=list)
@@ -936,8 +954,8 @@ async def effective_privilege_report(
         attributes = await connection.execute(
             text(
                 "SELECT rolsuper, rolcreaterole, rolcreatedb, rolinherit, "
-                "rolbypassrls, rolreplication FROM pg_catalog.pg_roles "
-                "WHERE rolname = :role"
+                "rolbypassrls, rolreplication, rolcanlogin "
+                "FROM pg_catalog.pg_roles WHERE rolname = :role"
             ),
             {"role": role},
         )
@@ -948,6 +966,7 @@ async def effective_privilege_report(
         report.inherit = bool(row[3])
         report.bypass_rls = bool(row[4])
         report.replication = bool(row[5])
+        report.can_login = bool(row[6])
 
         parents: dict[str, set[str]] = {}
         for member, granted in graph:
@@ -989,24 +1008,34 @@ async def effective_privilege_report(
 
         column_rows = await connection.execute(
             text(
-                "SELECT c.relname, a.attname, x.privilege_type "
+                "SELECT c.relname, a.attname, x.privilege_type, x.is_grantable, "
+                "CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE g.rolname END "
                 "FROM pg_catalog.pg_attribute a "
                 "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
                 "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
                 "CROSS JOIN LATERAL aclexplode(a.attacl) AS x "
-                "JOIN pg_catalog.pg_roles g ON g.oid = x.grantee "
+                "LEFT JOIN pg_catalog.pg_roles g ON g.oid = x.grantee "
                 "WHERE n.nspname = :schema AND c.relkind = 'r' "
                 "AND a.attnum > 0 AND NOT a.attisdropped "
-                "AND g.rolname = :role"
+                "AND (x.grantee = 0 OR g.rolname = :role)"
             ),
             {"schema": APPLICATION_SCHEMA, "role": role},
         )
         column_map: dict[str, list[str]] = {}
-        for table, column, privilege in column_rows.all():
-            column_map.setdefault(
-                f"{_as_text(table)}.{_as_text(column)}", []
-            ).append(_as_text(privilege))
+        public_columns: set[str] = set()
+        grant_option_columns: set[str] = set()
+        for table, column, privilege, is_grantable, grantee in column_rows.all():
+            key = f"{_as_text(table)}.{_as_text(column)}"
+            grantee_name = _as_text(grantee)
+            if grantee_name == "PUBLIC":
+                public_columns.add(key)
+                continue
+            column_map.setdefault(key, []).append(_as_text(privilege))
+            if is_grantable:
+                grant_option_columns.add(key)
         report.column_privileges = column_map
+        report.public_column_privileges = sorted(public_columns)
+        report.column_grant_options = sorted(grant_option_columns)
 
         grant_rows = await connection.execute(
             text(
@@ -1073,6 +1102,38 @@ async def missing_backup_tables(connection: AsyncConnection) -> list[str]:
     return sorted(existing - set(BACKUP_TABLE_PRIVILEGES))
 
 
+ROLE_DEFINITION_BY_NAME: dict[str, RoleDefinition] = {
+    definition.name: definition for definition in ROLE_DEFINITIONS
+}
+
+
+def _role_attribute_problems(role: str, report: RoleReport) -> list[str]:
+    """Return every role attribute that does not match its definition.
+
+    The check covers every service role, the migrator included, and every
+    attribute that could turn the role into an escalation path.
+    """
+    definition = ROLE_DEFINITION_BY_NAME[role]
+    problems: list[str] = []
+
+    def compare(label: str, actual: bool, expected: bool) -> None:
+        if actual == expected:
+            return
+        if actual:
+            problems.append(f"role {role} must not {label}")
+        else:
+            problems.append(f"role {role} must {label}")
+
+    compare("be a superuser", report.superuser, definition.superuser)
+    compare("create roles", report.create_role, definition.create_role)
+    compare("create databases", report.create_db, definition.create_db)
+    compare("inherit privileges", report.inherit, definition.inherit)
+    compare("bypass row security", report.bypass_rls, definition.bypass_rls)
+    compare("replicate", report.replication, definition.replication)
+    compare("log in", report.can_login, definition.login)
+    return problems
+
+
 async def verification_problems(
     connection: AsyncConnection,
 ) -> tuple[list[str], dict[str, RoleReport]]:
@@ -1085,19 +1146,7 @@ async def verification_problems(
         if not report.exists:
             problems.append(f"role {role} is missing")
             continue
-        if role in SERVICE_ROLES:
-            if report.superuser:
-                problems.append(f"role {role} is a superuser")
-            if report.create_role:
-                problems.append(f"role {role} may create roles")
-            if report.create_db:
-                problems.append(f"role {role} may create databases")
-            if report.inherit:
-                problems.append(f"role {role} inherits privileges")
-            if report.bypass_rls:
-                problems.append(f"role {role} bypasses row security")
-            if report.replication:
-                problems.append(f"role {role} may replicate")
+        problems.extend(_role_attribute_problems(role, report))
         if report.memberships:
             problems.append(
                 f"role {role} is a member of {', '.join(report.memberships)}"
@@ -1119,14 +1168,27 @@ async def verification_problems(
                     f"role {role} has {sorted(actual) or ['no']} on {table}, "
                     f"expected {sorted(expected) or ['no']}"
                 )
-        for key, privileges in sorted(report.column_privileges.items()):
-            table, _, column = key.partition(".")
-            expected = set(column_matrix.get(table, {}).get(column, frozenset()))
-            if set(privileges) != expected:
+        expected_columns: dict[str, set[str]] = {}
+        for table, columns in column_matrix.items():
+            for column, verbs in columns.items():
+                expected_columns[f"{table}.{column}"] = set(verbs)
+        actual_columns = {
+            key: set(privileges)
+            for key, privileges in report.column_privileges.items()
+        }
+        for key in sorted(set(expected_columns) | set(actual_columns)):
+            expected = expected_columns.get(key, set())
+            actual = actual_columns.get(key, set())
+            if actual != expected:
                 problems.append(
-                    f"role {role} has column {key} {sorted(privileges)}, "
+                    f"role {role} has column {key} {sorted(actual) or ['no']}, "
                     f"expected {sorted(expected) or ['no']}"
                 )
+        if report.column_grant_options:
+            problems.append(
+                f"role {role} holds column grant options on "
+                + ", ".join(report.column_grant_options)
+            )
         if report.forbidden_privileges:
             problems.append(
                 f"role {role} holds forbidden privileges: "
@@ -1150,6 +1212,18 @@ async def verification_problems(
                 f"{', '.join(report.database_privileges) or ['none']}"
             )
 
+    public_columns = sorted(
+        {
+            key
+            for report in reports.values()
+            for key in report.public_column_privileges
+        }
+    )
+    if public_columns:
+        problems.append(
+            "columns are granted to PUBLIC: " + ", ".join(public_columns)
+        )
+
     for role in SERVICE_ROLES:
         report = reports[role]
         if role == ROLE_RUNTIME:
@@ -1158,7 +1232,12 @@ async def verification_problems(
                     problems.append(
                         f"role {role} reaches the denied table {table}"
                     )
-                if report.column_privileges.get(f"{table}.id"):
+                reached_columns = [
+                    key
+                    for key in report.column_privileges
+                    if key.startswith(f"{table}.")
+                ]
+                if reached_columns:
                     problems.append(
                         f"role {role} reaches the denied table {table}"
                     )
