@@ -12,7 +12,11 @@ from alembic.script import ScriptDirectory
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core import rate_limits
+from app.core.config import get_settings
+from app.db.models.auth import RateLimitAttempt
 from app.db.models.core import (
     AppUser,
     Community,
@@ -42,8 +46,14 @@ from app.services.email_delivery import EmailSendResult
 
 
 class WebRegistrationIntentTests(unittest.IsolatedAsyncioTestCase):
+
+    async def _clear_shared_rate_limits(self) -> None:
+        """The shared limiter lives in the database, so its budget is reset here."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(RateLimitAttempt))
     async def asyncSetUp(self) -> None:
-        service._rate_limiter = None
+        await self._clear_shared_rate_limits()
         self.email_patcher = patch(
             "app.services.web_registration.send_web_registration_verification_code",
             return_value=EmailSendResult(sent=True, disabled=False),
@@ -195,7 +205,7 @@ class WebRegistrationIntentTests(unittest.IsolatedAsyncioTestCase):
         ]
 
     async def _assert_http_error(self, expected_status: int, expected_code: str, **updates) -> HTTPException:
-        service._rate_limiter = None
+        await self._clear_shared_rate_limits()
         with self.assertRaises(HTTPException) as raised:
             await self._create(**updates)
         self.assertEqual(raised.exception.status_code, expected_status)
@@ -602,6 +612,110 @@ class WebRegistrationIntentTests(unittest.IsolatedAsyncioTestCase):
     async def _document(self) -> LegalDocument:
         async with AsyncSessionLocal() as session:
             return await session.get(LegalDocument, self.document_id)
+
+    async def test_concurrent_registration_requests_do_not_starve_the_pool(
+        self,
+    ) -> None:
+        """The shared limiter must not need a second pooled connection.
+
+        The registration flow holds a business transaction, a pooled
+        connection and row locks while it runs. A deliberately small pool
+        shows that the limiter cannot wait for a connection of the same
+        pool.
+        """
+        business_engine = create_async_engine(
+            get_settings().db_dsn,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=10,
+        )
+        limiter_engine = create_async_engine(
+            get_settings().db_dsn,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=10,
+        )
+        business_sessions = async_sessionmaker(
+            business_engine,
+            expire_on_commit=False,
+        )
+        limiter_sessions = async_sessionmaker(
+            limiter_engine,
+            expire_on_commit=False,
+        )
+        payloads = [
+            self.payload(
+                idempotency_key=f"small-pool-key-{index}",
+                email=f"intent-small-pool-{index}@example.invalid",
+                phone=f"8 (900) 000-00-1{index}",
+            ).model_dump(mode="json")
+            for index in range(3)
+        ]
+        transport = httpx.ASGITransport(app=app)
+        try:
+            with (
+                patch("app.db.session.AsyncSessionLocal", business_sessions),
+                patch.object(
+                    rate_limits,
+                    "RateLimitSessionLocal",
+                    limiter_sessions,
+                ),
+            ):
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://testserver",
+                ) as client:
+                    responses = await asyncio.gather(
+                        *[
+                            client.post(
+                                "/web/registration-intents",
+                                json=payload,
+                            )
+                            for payload in payloads
+                        ]
+                    )
+        finally:
+            await business_engine.dispose()
+            await limiter_engine.dispose()
+
+        self.assertEqual(
+            [item.status_code for item in responses],
+            [201, 201, 201],
+            [item.text for item in responses],
+        )
+
+    async def test_free_and_paid_intents_are_admitted_below_the_limit(
+        self,
+    ) -> None:
+        free = await self._create(idempotency_key="shared-budget-free")
+        self.assertEqual(free.next_step, "confirm_email")
+
+        paid_option = await self._add_option(
+            price_amount=1200,
+            price_currency="RUB",
+        )
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                event = await session.get(Event, self.event_id)
+                assert event is not None
+                event.registration_mode = "internal_paid"
+
+        paid = await self._create(
+            idempotency_key="shared-budget-paid",
+            email="intent-shared-paid@example.invalid",
+            phone="+79000000077",
+            option_selections=[
+                {"option_id": paid_option.id, "quantity": 1},
+            ],
+        )
+        self.assertEqual(paid.next_step, "confirm_email")
+
+        # No payment is initiated and no registration is reserved yet.
+        async with AsyncSessionLocal() as session:
+            registrations = await session.scalar(
+                select(func.count(EventRegistration.id))
+            )
+        self.assertEqual(registrations, 0)
 
     async def test_free_mode_rejects_paid_donation_and_invalid_seat_count(self) -> None:
         paid = await self._add_option(price_amount=100)

@@ -19,6 +19,7 @@ from app.db.models.auth import (
     AuthSession,
     AuthSetPasswordCode,
     PasswordResetCode,
+    RateLimitAttempt,
 )
 from app.db.models.core import (
     AppUser,
@@ -49,7 +50,14 @@ TEST_CODE = "012345"
 
 
 class AuthEmailCodeTests(unittest.IsolatedAsyncioTestCase):
+
+    async def _clear_shared_rate_limits(self) -> None:
+        """The shared limiter lives in the database, so its budget is reset here."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(RateLimitAttempt))
     async def asyncSetUp(self) -> None:
+        await self._clear_shared_rate_limits()
         self.created_user_ids: list[UUID] = []
         self.created_community_ids: list[UUID] = []
 

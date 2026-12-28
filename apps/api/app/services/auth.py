@@ -18,11 +18,15 @@ from app.core.config import get_settings
 from app.core.hashids import hash_ip_optional, hash_user_agent_optional
 from app.core.passwords import hash_password, verify_password
 from app.core.rate_limits import (
-    InMemoryAuthEmailRateLimiter,
+    SHARED_RATE_LIMIT_SCOPE_AUTH_EMAIL,
     LoginRateLimitDenied,
     LoginRateLimitReservation,
     LoginRateLimitUnavailable,
+    RateLimitDecision,
+    SharedRateLimitDimension,
+    SharedRateLimitUnavailable,
     admit_login_attempt,
+    consume_shared_rate_limit,
     release_login_pair_reservation,
 )
 from app.core.tokens import create_access_token, create_refresh_token
@@ -93,7 +97,31 @@ _REQUIRED_SIGNUP_LEGAL_DOCUMENT_TYPES = (
 )
 _SIGNUP_LEGAL_DOCUMENT_TYPES = (*_REQUIRED_SIGNUP_LEGAL_DOCUMENT_TYPES, "privacy_policy")
 _MOBILE_SIGNUP_EVIDENCE_VERSION = "mobile-account-signup-v1"
-_auth_email_rate_limiter = InMemoryAuthEmailRateLimiter()
+
+
+class _AuthEmailRateLimiter:
+    """Shared PostgreSQL limiter for the authentication email flows.
+
+    The seam keeps one key-based entry point for the three authentication
+    email purposes and keeps the persistent storage behind it, so the
+    counters are shared by every API process and survive a restart.
+    """
+
+    async def consume(self, key: str) -> RateLimitDecision:
+        settings = get_settings()
+        return await consume_shared_rate_limit(
+            [
+                SharedRateLimitDimension(
+                    scope=SHARED_RATE_LIMIT_SCOPE_AUTH_EMAIL,
+                    bucket_key=key,
+                    max_attempts=settings.api_auth_email_rate_limit_max_attempts,
+                )
+            ],
+            window_seconds=settings.api_auth_email_rate_limit_window_seconds,
+        )
+
+
+_auth_email_rate_limiter = _AuthEmailRateLimiter()
 
 AuthCodeModel = (
     type[AuthEmailVerificationCode]
@@ -246,10 +274,29 @@ def _auth_email_rate_limit_key(purpose: str, normalized_email: str) -> str:
     return hash_token(f"auth-email:{purpose}:{normalized_email}")
 
 
-def _consume_auth_email_rate_limit(purpose: str, normalized_email: str) -> None:
-    decision = _auth_email_rate_limiter.consume(
-        _auth_email_rate_limit_key(purpose, normalized_email),
+def _auth_email_rate_limit_unavailable_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Auth email requests are temporarily unavailable",
     )
+
+
+async def _consume_auth_email_rate_limit(
+    purpose: str,
+    normalized_email: str,
+) -> None:
+    """Consume one authentication email attempt for the normalized address.
+
+    The attempt is committed in its own transaction before the business work
+    starts, so a failed delivery or a rolled back business transaction never
+    restores the budget. An unavailable storage fails closed.
+    """
+    try:
+        decision = await _auth_email_rate_limiter.consume(
+            _auth_email_rate_limit_key(purpose, normalized_email),
+        )
+    except SharedRateLimitUnavailable:
+        raise _auth_email_rate_limit_unavailable_error() from None
     if not decision.allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -935,7 +982,7 @@ async def create_password_reset_code(
     email: str,
 ) -> AuthCodeRequestResponse:
     normalized_email = normalize_email(email)
-    _consume_auth_email_rate_limit(_PASSWORD_RESET_PURPOSE, normalized_email)
+    await _consume_auth_email_rate_limit(_PASSWORD_RESET_PURPOSE, normalized_email)
 
     user = await _find_user_by_normalized_email(session, normalized_email)
     if (
@@ -999,7 +1046,10 @@ async def create_email_verification_code(
     email: str,
 ) -> AuthCodeRequestResponse:
     normalized_email = normalize_email(email)
-    _consume_auth_email_rate_limit(_EMAIL_VERIFICATION_PURPOSE, normalized_email)
+    await _consume_auth_email_rate_limit(
+        _EMAIL_VERIFICATION_PURPOSE,
+        normalized_email,
+    )
 
     user = await _find_user_by_normalized_email(session, normalized_email)
     if (
@@ -1065,7 +1115,7 @@ async def create_set_password_code(
     email: str,
 ) -> AuthCodeRequestResponse:
     normalized_email = normalize_email(email)
-    _consume_auth_email_rate_limit(_SET_PASSWORD_PURPOSE, normalized_email)
+    await _consume_auth_email_rate_limit(_SET_PASSWORD_PURPOSE, normalized_email)
 
     user = await _find_user_by_normalized_email(session, normalized_email)
     if (
@@ -1320,7 +1370,10 @@ async def register_password_user(
     legal_acceptances: SignupLegalAcceptances,
 ) -> RegisterResponse:
     normalized_email = normalize_email(email)
-    _consume_auth_email_rate_limit(_EMAIL_VERIFICATION_PURPOSE, normalized_email)
+    await _consume_auth_email_rate_limit(
+        _EMAIL_VERIFICATION_PURPOSE,
+        normalized_email,
+    )
     try:
         async with _transaction_scope(session):
             legal_documents = await _validated_signup_legal_documents(

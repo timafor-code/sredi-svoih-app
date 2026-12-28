@@ -20,7 +20,12 @@ from app.db.models.event_image import EventImage
 
 from app.core.config import get_settings
 from app.core.hashids import hash_ip_optional
-from app.core.rate_limits import AuthEmailRateLimitConfig, InMemoryAuthEmailRateLimiter
+from app.core.rate_limits import (
+    SHARED_RATE_LIMIT_SCOPE_WEB_REGISTRATION,
+    SharedRateLimitDimension,
+    SharedRateLimitUnavailable,
+    consume_shared_rate_limit,
+)
 from app.db.models.auth import WebRegistrationVerificationCode
 from app.db.models.core import (
     AppUser,
@@ -86,7 +91,6 @@ FLOW_UNAVAILABLE_DETAIL = {
     "code": "registration_intent_not_available",
     "message": "Registration intent is not available",
 }
-_rate_limiter: InMemoryAuthEmailRateLimiter | None = None
 
 
 def _now() -> datetime:
@@ -126,42 +130,68 @@ def _email_unavailable() -> HTTPException:
     )
 
 
-def _limiter() -> InMemoryAuthEmailRateLimiter:
-    global _rate_limiter
-    settings = get_settings()
-    if _rate_limiter is None:
-        _rate_limiter = InMemoryAuthEmailRateLimiter(
-            AuthEmailRateLimitConfig(
-                window_seconds=settings.api_web_registration_rate_limit_window_seconds,
-                max_attempts=settings.api_web_registration_rate_limit_max_attempts,
-            ),
-        )
-    return _rate_limiter
-
-
 def _hash_dimension(purpose: str, value: str) -> str:
     return hash_token(f"web-registration:{purpose}:{value}")
 
 
-def _consume_rate_limit(purpose: str, values: list[tuple[str, str | None]]) -> None:
-    for dimension, value in values:
-        if not value:
-            continue
-        decision = _limiter().consume(_hash_dimension(f"{purpose}:{dimension}", value))
-        if not decision.allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={"code": "rate_limited", "message": "Too many requests"},
-                headers={"Retry-After": str(decision.retry_after_seconds)},
-            )
+def _rate_limit_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "code": "service_unavailable",
+            "message": "Registration is temporarily unavailable",
+        },
+    )
+
+
+async def _consume_rate_limit(
+    purpose: str,
+    values: list[tuple[str, str | None]],
+) -> None:
+    """Consume one registration attempt in every present dimension.
+
+    Every dimension of the request is consumed in one transaction, so a
+    denied request never consumes a budget in another dimension and a
+    concurrent request can never exceed a budget. The attempt is committed
+    before the business work starts, so a rolled back intent never restores
+    the budget and a denied request never sends a verification code.
+    """
+    settings = get_settings()
+    dimensions = [
+        SharedRateLimitDimension(
+            scope=SHARED_RATE_LIMIT_SCOPE_WEB_REGISTRATION,
+            bucket_key=_hash_dimension(f"{purpose}:{name}", value),
+            max_attempts=settings.api_web_registration_rate_limit_max_attempts,
+        )
+        for name, value in values
+        if value
+    ]
+    if not dimensions:
+        return
+    try:
+        decision = await consume_shared_rate_limit(
+            dimensions,
+            window_seconds=settings.api_web_registration_rate_limit_window_seconds,
+        )
+    except SharedRateLimitUnavailable:
+        raise _rate_limit_unavailable() from None
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "rate_limited", "message": "Too many requests"},
+            headers={"Retry-After": str(decision.retry_after_seconds)},
+        )
 
 
 def _ip_signal(ip: str | None) -> str | None:
     return hash_ip_optional(ip)
 
 
-def _apply_submit_rate_limit(payload: WebRegistrationIntentRequest, ip: str | None) -> None:
-    _consume_rate_limit(
+async def _apply_submit_rate_limit(
+    payload: WebRegistrationIntentRequest,
+    ip: str | None,
+) -> None:
+    await _consume_rate_limit(
         "submit",
         [
             ("email", payload.email),
@@ -171,12 +201,12 @@ def _apply_submit_rate_limit(payload: WebRegistrationIntentRequest, ip: str | No
     )
 
 
-def _apply_intent_rate_limit(
+async def _apply_intent_rate_limit(
     purpose: str,
     intent: WebRegistrationIntent,
     ip: str | None,
 ) -> None:
-    _consume_rate_limit(
+    await _consume_rate_limit(
         purpose,
         [
             ("flow", intent.flow_token_hash),
@@ -611,7 +641,7 @@ async def _issue_initial_code(
         await session.commit()
         return
 
-    _apply_intent_rate_limit("issue", intent, ip)
+    await _apply_intent_rate_limit("issue", intent, ip)
     code, code_hash = await _new_unique_verification_code(session, intent.id)
     code_row = WebRegistrationVerificationCode(
         registration_intent_id=intent.id,
@@ -753,7 +783,7 @@ async def create_intent(
             payload.event_id,
             for_update=True,
         )
-        _apply_submit_rate_limit(payload, ip)
+        await _apply_submit_rate_limit(payload, ip)
         seats_count, questionnaire_form_id, normalized_answers = (
             await _validate_references(
                 session,
@@ -983,7 +1013,7 @@ async def resend_code(
         await session.rollback()
         raise _flow_unavailable()
 
-    _apply_intent_rate_limit("resend", intent, ip)
+    await _apply_intent_rate_limit("resend", intent, ip)
     latest = await session.scalar(
         select(WebRegistrationVerificationCode)
         .where(WebRegistrationVerificationCode.registration_intent_id == intent.id)
@@ -1517,7 +1547,7 @@ async def _confirm_once(
         await session.rollback()
         raise
 
-    _apply_intent_rate_limit("confirm", intent, ip)
+    await _apply_intent_rate_limit("confirm", intent, ip)
     submitted_hash = _verification_code_hash(intent.id, code)
     code_row = await session.scalar(
         select(WebRegistrationVerificationCode)

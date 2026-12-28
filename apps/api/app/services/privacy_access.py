@@ -16,7 +16,12 @@ from starlette.concurrency import run_in_threadpool
 
 from app.core.authorization import get_current_user
 from app.core.config import get_settings
-from app.core.rate_limits import AuthEmailRateLimitConfig, InMemoryAuthEmailRateLimiter
+from app.core.rate_limits import (
+    SHARED_RATE_LIMIT_SCOPE_PRIVACY_EMAIL,
+    SharedRateLimitDimension,
+    SharedRateLimitUnavailable,
+    consume_shared_rate_limit,
+)
 from app.db.models.auth import PrivacyAccessCode, PrivacyAccessSession
 from app.db.models.avatar import ProfileAvatar
 from app.db.models.core import (
@@ -58,7 +63,6 @@ PRIVACY_EXPORT_VERSION = "privacy-self-service-v1"
 _SESSION_TOKEN_BYTES = 32
 _CODE_GENERATION_ATTEMPTS = 20
 _bearer_scheme = HTTPBearer(auto_error=False)
-_privacy_email_rate_limiter: InMemoryAuthEmailRateLimiter | None = None
 
 
 @dataclass(frozen=True)
@@ -97,19 +101,6 @@ def _invalid_code_error() -> HTTPException:
 
 def _privacy_session_error(code: str, message: str) -> HTTPException:
     return _error(status.HTTP_401_UNAUTHORIZED, code, message)
-
-
-def _privacy_rate_limiter() -> InMemoryAuthEmailRateLimiter:
-    global _privacy_email_rate_limiter
-    if _privacy_email_rate_limiter is None:
-        settings = get_settings()
-        _privacy_email_rate_limiter = InMemoryAuthEmailRateLimiter(
-            AuthEmailRateLimitConfig(
-                window_seconds=settings.api_privacy_email_rate_limit_window_seconds,
-                max_attempts=settings.api_privacy_email_rate_limit_max_attempts,
-            ),
-        )
-    return _privacy_email_rate_limiter
 
 
 def _privacy_email_rate_limit_key(normalized_email: str) -> str:
@@ -182,9 +173,23 @@ async def _process_privacy_access_request(
     *,
     normalized_email: str,
 ) -> None:
-    decision = _privacy_rate_limiter().consume(
-        _privacy_email_rate_limit_key(normalized_email),
-    )
+    settings = get_settings()
+    try:
+        decision = await consume_shared_rate_limit(
+            [
+                SharedRateLimitDimension(
+                    scope=SHARED_RATE_LIMIT_SCOPE_PRIVACY_EMAIL,
+                    bucket_key=_privacy_email_rate_limit_key(normalized_email),
+                    max_attempts=settings.api_privacy_email_rate_limit_max_attempts,
+                )
+            ],
+            window_seconds=settings.api_privacy_email_rate_limit_window_seconds,
+        )
+    except SharedRateLimitUnavailable:
+        # The storage is unavailable: the request fails closed and silently,
+        # so a privacy access code is never sent.
+        logger.warning("Privacy access rate-limit storage is unavailable")
+        return
     if not decision.allowed:
         return
 
@@ -193,7 +198,6 @@ async def _process_privacy_access_request(
         await session.rollback()
         return
 
-    settings = get_settings()
     try:
         now = _now()
         code, code_hash = await _new_unique_code(session, user.id)
