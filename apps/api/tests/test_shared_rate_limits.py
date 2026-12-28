@@ -16,7 +16,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import delete, func, select, text
@@ -36,6 +36,7 @@ from app.db.models.core import AppUser
 from app.db.privileges import ROLE_MIGRATOR, ROLE_RUNTIME
 from app.db.session import AsyncSessionLocal, engine
 from app.main import app
+from app.services import auth as auth_service
 from app.services import privacy_access as privacy_service
 from app.services.email_delivery import EmailSendResult
 from app.services.privacy_email_service import PrivacyEmailDeliveryError
@@ -455,6 +456,7 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(remaining, 0)
 
     async def test_expired_rows_are_removed_in_bounded_batches(self) -> None:
+        self.assertEqual(rate_limits._SHARED_RATE_LIMIT_CLEANUP_LIMIT, 256)
         now = datetime.now(UTC)
         async with AsyncSessionLocal() as session:
             async with session.begin():
@@ -525,6 +527,8 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
             restricted_engine,
             expire_on_commit=False,
         )
+        expired_key = f"runtime-expired-{self.marker}"
+        await self._insert_expired_attempt(expired_key, scope=PRIVACY_SCOPE)
         try:
             with patch.object(rate_limits, "RateLimitSessionLocal", restricted):
                 decision = await self._consume(f"runtime-{self.marker}")
@@ -532,6 +536,17 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self._attempt_count(AUTH_SCOPE), 1)
         finally:
             await restricted_engine.dispose()
+
+        # The cleanup ran under the restricted role as well: it may use the
+        # advisory lock and the transaction-local timeouts, but it needs no
+        # additional privilege.
+        async with AsyncSessionLocal() as session:
+            remaining = await session.scalar(
+                select(func.count(RateLimitAttempt.id)).where(
+                    RateLimitAttempt.bucket_key == expired_key,
+                )
+            )
+        self.assertEqual(remaining, 0)
 
         async with self._role_connection(ROLE_RUNTIME) as connection:
             granted = await connection.scalar(
@@ -577,6 +592,267 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertGreater(login_rows, 0)
 
+    @asynccontextmanager
+    async def _hold_advisory_lock(self, lock_id: int):
+        """Hold a transaction-scoped advisory lock in another transaction."""
+        session = AsyncSessionLocal()
+        try:
+            async with session.begin():
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(:lock_id)"),
+                    {"lock_id": lock_id},
+                )
+                yield
+        finally:
+            await session.close()
+
+    @asynccontextmanager
+    async def _hold_cleanup_lock(self):
+        """Hold the dedicated cleanup lock in another transaction."""
+        session = AsyncSessionLocal()
+        try:
+            async with session.begin():
+                acquired = await session.scalar(
+                    text(
+                        "SELECT pg_try_advisory_xact_lock("
+                        "CAST(:class_id AS integer), CAST(:object_id AS integer))"
+                    ),
+                    {
+                        "class_id": rate_limits._CLEANUP_LOCK_CLASS_ID,
+                        "object_id": rate_limits._CLEANUP_LOCK_OBJECT_ID,
+                    },
+                )
+                self.assertTrue(acquired)
+                yield
+        finally:
+            await session.close()
+
+    @asynccontextmanager
+    async def _hold_row_lock(self, row_id):
+        """Hold a row lock of one attempt row in another transaction."""
+        session = AsyncSessionLocal()
+        try:
+            async with session.begin():
+                await session.execute(
+                    text(
+                        "SELECT id FROM rate_limit_attempts "
+                        "WHERE id = :row_id FOR UPDATE"
+                    ),
+                    {"row_id": row_id},
+                )
+                yield
+        finally:
+            await session.close()
+
+    async def _insert_expired_attempt(
+        self,
+        bucket_key: str,
+        *,
+        scope: str = AUTH_SCOPE,
+    ) -> UUID:
+        """Insert one expired attempt row and return its identifier."""
+        now = datetime.now(UTC)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                attempt = RateLimitAttempt(
+                    scope=scope,
+                    bucket_key=bucket_key,
+                    attempted_at=now - timedelta(seconds=1000),
+                    expires_at=now - timedelta(seconds=100),
+                )
+                session.add(attempt)
+                await session.flush()
+                return attempt.id
+
+    async def test_cleanup_skips_when_another_transaction_holds_the_lock(
+        self,
+    ) -> None:
+        """A busy cleanup lock skips the cleanup instead of blocking it."""
+        expired_key = f"cleanup-lock-{self.marker}"
+        await self._insert_expired_attempt(expired_key)
+
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        async with self._hold_cleanup_lock():
+            await rate_limits._delete_expired_rate_limit_attempts(
+                now=datetime.now(UTC),
+            )
+        elapsed = loop.time() - started
+
+        # The cleanup returned at once and left the expired row in place.
+        self.assertLess(elapsed, 1.0)
+        async with AsyncSessionLocal() as session:
+            remaining = await session.scalar(
+                select(func.count(RateLimitAttempt.id)).where(
+                    RateLimitAttempt.bucket_key == expired_key,
+                )
+            )
+        self.assertEqual(remaining, 1)
+
+    async def test_concurrent_cleanups_do_not_block_one_another(self) -> None:
+        """Two cleanups at the same time never wait for each other."""
+        expired_key = f"cleanup-concurrent-{self.marker}"
+        now = datetime.now(UTC)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                for _ in range(rate_limits._SHARED_RATE_LIMIT_CLEANUP_LIMIT + 20):
+                    session.add(
+                        RateLimitAttempt(
+                            scope=AUTH_SCOPE,
+                            bucket_key=expired_key,
+                            attempted_at=now - timedelta(seconds=1000),
+                            expires_at=now - timedelta(seconds=100),
+                        )
+                    )
+
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await asyncio.gather(
+            rate_limits._delete_expired_rate_limit_attempts(now=now),
+            rate_limits._delete_expired_rate_limit_attempts(now=now),
+        )
+        elapsed = loop.time() - started
+
+        # Neither cleanup waited for the other: the batch limit bounds the
+        # work of a single cleanup.
+        self.assertLess(elapsed, 5.0)
+        async with AsyncSessionLocal() as session:
+            remaining = await session.scalar(
+                select(func.count(RateLimitAttempt.id)).where(
+                    RateLimitAttempt.bucket_key == expired_key,
+                )
+            )
+        self.assertLessEqual(remaining, 20)
+
+    async def test_admission_lock_timeout_fails_closed(self) -> None:
+        """A lock timeout fails closed and stores no attempt row."""
+        key = f"timeout-{self.marker}"
+        lock_id = rate_limits._advisory_lock_id(AUTH_SCOPE, key)
+        with patch.object(rate_limits, "_ADMISSION_LOCK_TIMEOUT", "200ms"):
+            async with self._hold_advisory_lock(lock_id):
+                with self.assertRaises(rate_limits.SharedRateLimitUnavailable):
+                    await self._consume(key)
+
+        self.assertEqual(await self._attempt_count(AUTH_SCOPE), 0)
+
+    async def test_admission_lock_timeout_answers_the_endpoint_with_503(
+        self,
+    ) -> None:
+        """The endpoint keeps its fail-closed answer on a lock timeout."""
+        key = auth_service._auth_email_rate_limit_key(
+            auth_service._PASSWORD_RESET_PURPOSE,
+            self.email,
+        )
+        lock_id = rate_limits._advisory_lock_id(AUTH_SCOPE, key)
+        with patch.object(rate_limits, "_ADMISSION_LOCK_TIMEOUT", "200ms"):
+            async with self._hold_advisory_lock(lock_id):
+                response = await self._post(
+                    "/auth/request-password-reset",
+                    {"email": self.email},
+                )
+
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual(response.json()["error"]["code"], "service_unavailable")
+        self.assertEqual(self.reset_codes, [])
+
+    async def test_cleanup_timeout_keeps_the_committed_decision(self) -> None:
+        """A cleanup timeout never changes a committed admission decision."""
+        expired_key = f"cleanup-timeout-{self.marker}"
+        expired_id = await self._insert_expired_attempt(expired_key)
+
+        with patch.object(rate_limits, "_CLEANUP_STATEMENT_TIMEOUT", "1ms"):
+            async with self._hold_row_lock(expired_id):
+                for _ in range(MAX_ATTEMPTS):
+                    response = await self._post(
+                        "/auth/request-password-reset",
+                        {"email": self.email},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                blocked = await self._post(
+                    "/auth/request-password-reset",
+                    {"email": self.email},
+                )
+
+        # The denied request stays a 429 and not a 503.
+        self.assertEqual(blocked.status_code, 429, blocked.text)
+        self.assertEqual(blocked.json()["error"]["code"], "rate_limited")
+        self.assertIn("Retry-After", blocked.headers)
+
+        # The cleanup timed out on the locked row and left it in place.
+        async with AsyncSessionLocal() as session:
+            remaining = await session.scalar(
+                select(func.count(RateLimitAttempt.id)).where(
+                    RateLimitAttempt.bucket_key == expired_key,
+                )
+            )
+        self.assertEqual(remaining, 1)
+
+    async def test_privacy_access_stays_silent_when_the_admission_times_out(
+        self,
+    ) -> None:
+        """A lock timeout keeps the privacy flow silent and sends no mail."""
+        key = privacy_service._privacy_email_rate_limit_key(self.email)
+        lock_id = rate_limits._advisory_lock_id(PRIVACY_SCOPE, key)
+        sent: list[object] = []
+
+        def _capture(*args, **kwargs) -> EmailSendResult:
+            sent.append(kwargs)
+            return EmailSendResult(sent=True, disabled=False)
+
+        with (
+            patch.object(rate_limits, "_ADMISSION_LOCK_TIMEOUT", "200ms"),
+            patch(
+                "app.services.privacy_access.send_privacy_access_code",
+                side_effect=_capture,
+            ),
+        ):
+            async with self._hold_advisory_lock(lock_id):
+                response = await self._post(
+                    "/privacy/access/request",
+                    {"email": self.email},
+                )
+
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertTrue(response.json()["data"]["accepted"])
+        self.assertEqual(sent, [])
+        async with AsyncSessionLocal() as session:
+            codes = await session.scalar(
+                select(func.count(PrivacyAccessCode.id)).where(
+                    PrivacyAccessCode.user_id == self.user_id,
+                )
+            )
+        self.assertEqual(codes, 0)
+
+    async def test_transaction_timeouts_do_not_leak_into_other_transactions(
+        self,
+    ) -> None:
+        """The transaction-local timeouts never reach another transaction."""
+        async with AsyncSessionLocal() as session:
+            application_before = (
+                await session.scalar(text("SHOW lock_timeout")),
+                await session.scalar(text("SHOW statement_timeout")),
+            )
+        async with rate_limits.RateLimitSessionLocal() as session:
+            limiter_before = (
+                await session.scalar(text("SHOW lock_timeout")),
+                await session.scalar(text("SHOW statement_timeout")),
+            )
+
+        await self._consume(f"leak-{self.marker}")
+
+        async with AsyncSessionLocal() as session:
+            application_after = (
+                await session.scalar(text("SHOW lock_timeout")),
+                await session.scalar(text("SHOW statement_timeout")),
+            )
+        async with rate_limits.RateLimitSessionLocal() as session:
+            limiter_after = (
+                await session.scalar(text("SHOW lock_timeout")),
+                await session.scalar(text("SHOW statement_timeout")),
+            )
+
+        self.assertEqual(application_after, application_before)
+        self.assertEqual(limiter_after, limiter_before)
     def _ambient_dsn(self) -> str:
         return get_settings().db_dsn
 

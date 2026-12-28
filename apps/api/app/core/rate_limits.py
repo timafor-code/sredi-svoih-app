@@ -59,9 +59,17 @@ def _utcnow() -> datetime:
 #
 # Cleanup: expired rows are deleted in bounded batches in a transaction
 # of their own, so a denied request does not roll the cleanup back and an
-# admission never waits for the rows of another request. While no traffic
-# arrives the rows stay in place; they never affect an admission and later
-# traffic removes them.
+# admission never waits for the rows of another request. The cleanup takes a
+# dedicated non-blocking advisory lock, so concurrent cleanups skip instead
+# of competing for the same rows, and it runs with its own tight timeouts.
+# While no traffic arrives the rows stay in place; they never affect an
+# admission and later traffic removes them.
+#
+# Timeouts: the admission and the cleanup run with transaction-local lock
+# and statement timeouts, so a contended key or a stalled statement cannot
+# hold a request indefinitely and the settings never reach another
+# transaction. A timeout of the admission fails closed, a timeout of the
+# cleanup is a best-effort failure that leaves the decision untouched.
 #
 # Cardinality: the rows of one key are bounded by the attempts of one
 # window, but the number of keys is not bounded by the limiter. The size of
@@ -81,6 +89,33 @@ SHARED_RATE_LIMIT_SCOPE_PRIVACY_EMAIL = "privacy_email"
 _SHARED_RATE_LIMIT_CLEANUP_LIMIT = 256
 
 _STORAGE_ERRORS = (SQLAlchemyError, OSError, TimeoutError)
+
+# Timeout budgets of the shared limiter. They are applied with `SET LOCAL`,
+# so they belong to the transaction that sets them and never reach another
+# request, another connection or a business transaction.
+#
+# The admission holds every advisory lock for the time of two indexed count
+# queries and one insert, which is milliseconds. Three seconds is far above
+# the wait of a realistic burst on a single key and bounds the request path
+# if a lock is held by a stalled transaction. The statement timeout is
+# larger than the lock timeout, so a single slow statement is reported
+# after a lock wait would have been reported.
+#
+# The cleanup is opportunistic and must never delay the request path, so it
+# gets the tighter budgets. A cleanup that hits a timeout is a best-effort
+# failure: the expired rows stay in place and the next request removes them.
+_ADMISSION_LOCK_TIMEOUT = "3s"
+_ADMISSION_STATEMENT_TIMEOUT = "10s"
+_CLEANUP_LOCK_TIMEOUT = "1s"
+_CLEANUP_STATEMENT_TIMEOUT = "5s"
+
+# The cleanup lock uses the two-argument advisory lock space with a
+# reserved class id. PostgreSQL keeps that space apart from the
+# one-argument space of the admission locks, so a cleanup can never block
+# an admission, and the PR-03 login limiter uses row locks instead of
+# advisory locks.
+_CLEANUP_LOCK_CLASS_ID = 0x53524C43  # "SRLC"
+_CLEANUP_LOCK_OBJECT_ID = 1
 
 
 class SharedRateLimitUnavailable(Exception):
@@ -131,6 +166,48 @@ async def _lock_shared_rate_limit_dimensions(
                 )
             },
         )
+
+
+async def _apply_transaction_timeouts(
+    session: AsyncSession,
+    *,
+    lock_timeout: str,
+    statement_timeout: str,
+) -> None:
+    """Bound the lock wait and the runtime of the current transaction.
+
+    `SET LOCAL` applies the values to the transaction that sets them: they
+    are reset when that transaction ends and never reach another request,
+    another connection or a business transaction. The values are module
+    constants and never request data.
+    """
+    await session.execute(
+        text(f"SET LOCAL lock_timeout = '{lock_timeout}'"),
+    )
+    await session.execute(
+        text(f"SET LOCAL statement_timeout = '{statement_timeout}'"),
+    )
+
+
+async def _try_lock_shared_rate_limit_cleanup(session: AsyncSession) -> bool:
+    """Try to take the dedicated cleanup lock without waiting.
+
+    The lock lives in the two-argument advisory lock space, which PostgreSQL
+    keeps apart from the one-argument space of the admission locks. Only one
+    cleanup runs at a time, and a cleanup that finds the lock busy skips
+    immediately instead of competing for the same expired rows.
+    """
+    acquired = await session.scalar(
+        text(
+            "SELECT pg_try_advisory_xact_lock("
+            "CAST(:class_id AS integer), CAST(:object_id AS integer))"
+        ),
+        {
+            "class_id": _CLEANUP_LOCK_CLASS_ID,
+            "object_id": _CLEANUP_LOCK_OBJECT_ID,
+        },
+    )
+    return bool(acquired)
 
 
 async def _active_attempts(
@@ -187,6 +264,15 @@ async def consume_shared_rate_limit(
     try:
         async with RateLimitSessionLocal() as session:
             async with session.begin():
+                # The transaction waits for the advisory locks of its
+                # dimensions at most for the admission lock timeout and
+                # runs at most for the admission statement timeout. A
+                # timeout is a storage failure and fails closed.
+                await _apply_transaction_timeouts(
+                    session,
+                    lock_timeout=_ADMISSION_LOCK_TIMEOUT,
+                    statement_timeout=_ADMISSION_STATEMENT_TIMEOUT,
+                )
                 await _lock_shared_rate_limit_dimensions(session, ordered)
                 # The authoritative timestamp is taken after the locks: a
                 # request that waited for its key must not be recorded with
@@ -271,13 +357,34 @@ async def _delete_expired_rate_limit_attempts(*, now: datetime) -> None:
 
     The cleanup runs in a transaction of its own on the dedicated pool, so a
     denied request does not roll it back, an admission never waits for the
-    rows of another request, and the batch stays bounded. A failing cleanup
-    never affects an admission: the rows stay in place and are removed by
-    later traffic.
+    rows of another request, and the batch stays bounded.
+
+    Only one cleanup runs at a time: the transaction takes a dedicated
+    non-blocking advisory lock and skips the cleanup when another
+    transaction holds it, so concurrent cleanups do not compete for the same
+    expired rows. The lock and the statements of the cleanup are bounded by
+    the cleanup timeouts.
+
+    A failing cleanup never affects an admission: the rows stay in place and
+    are removed by later traffic.
     """
     try:
         async with RateLimitSessionLocal() as session:
             async with session.begin():
+                await _apply_transaction_timeouts(
+                    session,
+                    lock_timeout=_CLEANUP_LOCK_TIMEOUT,
+                    statement_timeout=_CLEANUP_STATEMENT_TIMEOUT,
+                )
+                if not await _try_lock_shared_rate_limit_cleanup(session):
+                    # Another transaction is already cleaning up: skipping
+                    # keeps the concurrent cleanups from competing for the
+                    # same expired rows.
+                    logger.debug(
+                        "Shared rate-limit cleanup skipped: another "
+                        "transaction holds the cleanup lock"
+                    )
+                    return
                 expired = (
                     select(RateLimitAttempt.id)
                     .where(RateLimitAttempt.expires_at <= now)
