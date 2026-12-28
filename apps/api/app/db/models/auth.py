@@ -386,3 +386,50 @@ class AuthLoginRateLimitBucket(Base):
     )
     created_at: Mapped[datetime] = timestamptz_now()
     updated_at: Mapped[datetime] = timestamptz_now()
+
+
+class RateLimitAttempt(Base):
+    """Pseudonymous, expiring rows for the shared sliding rate-limit windows.
+
+    One row is one admitted attempt, so the window can slide: an attempt
+    counts while ``attempted_at`` is newer than the window cut-off. The rows
+    never reference an account and never store raw email addresses, raw IP
+    addresses, passwords or tokens: ``bucket_key`` holds a purpose-separated
+    HMAC digest only.
+    """
+
+    __tablename__ = "rate_limit_attempts"
+    __table_args__ = (
+        CheckConstraint(
+            "btrim(scope) <> ''",
+            name="rate_limit_attempts_scope_not_empty",
+        ),
+        CheckConstraint(
+            "btrim(bucket_key) <> ''",
+            name="rate_limit_attempts_bucket_key_not_empty",
+        ),
+        CheckConstraint(
+            "expires_at > attempted_at",
+            name="rate_limit_attempts_window_check",
+        ),
+        Index(
+            "rate_limit_attempts_scope_bucket_key_attempted_at_idx",
+            "scope",
+            "bucket_key",
+            "attempted_at",
+        ),
+        Index("rate_limit_attempts_expires_at_idx", "expires_at"),
+    )
+
+    id: Mapped[UUID] = uuid_pk()
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    bucket_key: Mapped[str] = mapped_column(Text, nullable=False)
+    attempted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = timestamptz_now()

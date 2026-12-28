@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
@@ -13,7 +14,11 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import Settings
-from app.db.models.auth import AuthSetPasswordCode, WebRegistrationVerificationCode
+from app.db.models.auth import (
+    AuthSetPasswordCode,
+    RateLimitAttempt,
+    WebRegistrationVerificationCode,
+)
 from app.db.models.event_image import EventImage
 from app.db.models.core import (
     AppUser,
@@ -57,8 +62,14 @@ from app.storage.event_images import (
 
 
 class WebRegistrationEmailFinalizeTests(unittest.IsolatedAsyncioTestCase):
+
+    async def _clear_shared_rate_limits(self) -> None:
+        """The shared limiter lives in the database, so its budget is reset here."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(RateLimitAttempt))
     async def asyncSetUp(self) -> None:
-        service._rate_limiter = None
+        await self._clear_shared_rate_limits()
         self.community_id = uuid4()
         self.event_id = uuid4()
         self.document_id = uuid4()
@@ -318,6 +329,46 @@ class WebRegistrationEmailFinalizeTests(unittest.IsolatedAsyncioTestCase):
         async with AsyncSessionLocal() as session:
             count = await session.scalar(select(func.count()).select_from(WebParticipantSession))
         self.assertEqual(count, 1)
+
+    async def test_concurrent_confirmation_completes_the_intent_once(self) -> None:
+        created, code = await self.create()
+
+        async def confirm() -> tuple[bool, str]:
+            async with AsyncSessionLocal() as session:
+                try:
+                    result = await service.confirm_email(
+                        session,
+                        created.flow_id,
+                        code,
+                        "192.0.2.30",
+                    )
+                except HTTPException as exc:
+                    return False, str(exc.detail)
+                return True, result.intent_status
+
+        outcomes = await asyncio.gather(confirm(), confirm())
+        confirmed = [item for item in outcomes if item[0]]
+        rejected = [item for item in outcomes if not item[0]]
+
+        # The completion happens once. A request that arrives after the
+        # completion replays the confirmed outcome instead of creating a
+        # second registration.
+        self.assertGreaterEqual(len(confirmed), 1)
+        self.assertEqual(len(confirmed) + len(rejected), 2)
+        self.assertTrue(all(item[1] == "confirmed" for item in confirmed))
+
+        async with AsyncSessionLocal() as session:
+            registrations = await session.scalar(
+                select(func.count(EventRegistration.id))
+            )
+            users = await session.scalar(
+                select(func.count(AppUser.id)).where(
+                    AppUser.email == self.email,
+                )
+            )
+        self.assertEqual(registrations, 1)
+        self.assertEqual(users, 1)
+        self.assertEqual(len(self.result_deliveries), 1)
 
     async def test_schema_is_hash_only_constrained_and_cascades(self) -> None:
         created, plaintext = await self.create()

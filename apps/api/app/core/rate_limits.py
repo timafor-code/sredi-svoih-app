@@ -1,15 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import logging
 import math
-from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,16 +19,10 @@ from app.core.config import Settings, get_settings
 # Reuse the existing backend-only HMAC infrastructure so limiter keys stay
 # pseudonymous and purpose separated without duplicating secret handling.
 from app.core.hashids import _hmac_sha256
-from app.db.models.auth import AuthLoginRateLimitBucket
+from app.db.models.auth import AuthLoginRateLimitBucket, RateLimitAttempt
 from app.db.session import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class AuthEmailRateLimitConfig:
-    window_seconds: int
-    max_attempts: int
 
 
 @dataclass(frozen=True)
@@ -39,85 +33,245 @@ class RateLimitDecision:
     reset_at: datetime
 
 
-def get_auth_email_rate_limit_config(
-    settings: Settings | None = None,
-) -> AuthEmailRateLimitConfig:
-    resolved_settings = settings or get_settings()
-    return AuthEmailRateLimitConfig(
-        window_seconds=resolved_settings.api_auth_email_rate_limit_window_seconds,
-        max_attempts=resolved_settings.api_auth_email_rate_limit_max_attempts,
-    )
-
-
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-class InMemoryAuthEmailRateLimiter:
-    """Local helper only; replace with persistent/distributed storage if needed."""
+# ---------------------------------------------------------------------------
+# Shared sliding-window admission control
+# ---------------------------------------------------------------------------
+#
+# Algorithm: one row per admitted attempt. A key owns the rows of one scope
+# and one bucket key, and an attempt counts while its timestamp is newer than
+# the window cut-off, so the window slides exactly as the process-local
+# limiter did. The rows hold no personal data: the bucket key is a
+# purpose-separated HMAC digest, never a raw address or identifier.
+#
+# Atomicity: every dimension of one request is locked in a fixed order inside
+# a single transaction. The lock is a transaction-scoped advisory lock, so
+# concurrent requests for the same key are serialized across API processes
+# without a lock table and without blocking unrelated keys. A denied attempt
+# rolls the transaction back, so it consumes nothing and creates no row.
+#
+# Durability: the counters are committed before the business work starts, so
+# a failed business transaction never restores an abuse-control budget, and
+# the budget survives an API restart.
+#
+# Cleanup: expired rows are deleted in bounded batches on limiter traffic.
+# While no traffic arrives the rows stay in place; they never affect an
+# admission and later traffic removes them.
 
-    def __init__(
-        self,
-        config: AuthEmailRateLimitConfig | None = None,
-        *,
-        now_fn: Callable[[], datetime] = _utcnow,
-    ) -> None:
-        self._config = config or get_auth_email_rate_limit_config()
-        self._now_fn = now_fn
-        self._attempts: dict[str, deque[datetime]] = defaultdict(deque)
+SHARED_RATE_LIMIT_SCOPE_AUTH_EMAIL = "auth_email"
+SHARED_RATE_LIMIT_SCOPE_WEB_REGISTRATION = "web_registration"
+SHARED_RATE_LIMIT_SCOPE_PRIVACY_EMAIL = "privacy_email"
 
-    def check(self, key: str) -> RateLimitDecision:
-        now = self._now_fn()
-        attempts = self._active_attempts(key, now)
-        return self._decision(attempts, now)
+_SHARED_RATE_LIMIT_CLEANUP_LIMIT = 256
 
-    def consume(self, key: str) -> RateLimitDecision:
-        now = self._now_fn()
-        attempts = self._active_attempts(key, now)
-        if len(attempts) >= self._config.max_attempts:
-            return self._decision(attempts, now)
+_STORAGE_ERRORS = (SQLAlchemyError, OSError, TimeoutError)
 
-        attempts.append(now)
+
+class SharedRateLimitUnavailable(Exception):
+    """Raised when the shared rate-limit storage cannot be used."""
+
+
+@dataclass(frozen=True)
+class SharedRateLimitDimension:
+    """One budget of one request: the scope, the key and the allowance."""
+
+    scope: str
+    bucket_key: str
+    max_attempts: int
+
+
+class _SharedRateLimitRejected(Exception):
+    """Internal signal that rolls the admission transaction back."""
+
+    def __init__(self, decision: RateLimitDecision) -> None:
+        super().__init__("shared rate limit exceeded")
+        self.decision = decision
+
+
+def _advisory_lock_id(scope: str, bucket_key: str) -> int:
+    """Derive a stable advisory-lock key from a scope and a bucket key.
+
+    The bucket key is already a purpose-separated HMAC digest, so hashing it
+    again leaks nothing and keeps the lock key stable across processes.
+    """
+    digest = hashlib.sha256(
+        f"{scope}\x00{bucket_key}".encode("utf-8")
+    ).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+async def _lock_shared_rate_limit_dimensions(
+    session: AsyncSession,
+    dimensions: Sequence[SharedRateLimitDimension],
+) -> None:
+    """Lock every dimension in a fixed order for the rest of the transaction."""
+    for dimension in dimensions:
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_id)"),
+            {
+                "lock_id": _advisory_lock_id(
+                    dimension.scope,
+                    dimension.bucket_key,
+                )
+            },
+        )
+
+
+async def _active_attempts(
+    session: AsyncSession,
+    dimension: SharedRateLimitDimension,
+    *,
+    cutoff: datetime,
+) -> tuple[int, datetime | None]:
+    """Return the active attempt count and the oldest active attempt."""
+    count, oldest = (
+        await session.execute(
+            select(
+                func.count(RateLimitAttempt.id),
+                func.min(RateLimitAttempt.attempted_at),
+            ).where(
+                RateLimitAttempt.scope == dimension.scope,
+                RateLimitAttempt.bucket_key == dimension.bucket_key,
+                RateLimitAttempt.attempted_at > cutoff,
+            )
+        )
+    ).one()
+    return int(count or 0), oldest
+
+
+async def consume_shared_rate_limit(
+    dimensions: Sequence[SharedRateLimitDimension],
+    *,
+    window_seconds: int,
+) -> RateLimitDecision:
+    """Consume one attempt in every dimension of one request.
+
+    The dimensions are locked in a fixed order inside a single transaction, so
+    concurrent requests can never exceed a budget. A denied attempt rolls the
+    transaction back and therefore consumes nothing in any dimension. Storage
+    failures fail closed with SharedRateLimitUnavailable.
+    """
+    now = _utcnow()
+    cutoff = now - timedelta(seconds=window_seconds)
+    ordered = sorted(dimensions, key=lambda item: (item.scope, item.bucket_key))
+    if not ordered:
         return RateLimitDecision(
             allowed=True,
-            remaining=max(self._config.max_attempts - len(attempts), 0),
-            retry_after_seconds=0,
-            reset_at=attempts[0] + timedelta(seconds=self._config.window_seconds),
-        )
-
-    def clear(self, key: str) -> None:
-        self._attempts.pop(key, None)
-
-    def _active_attempts(self, key: str, now: datetime) -> deque[datetime]:
-        if not key:
-            raise ValueError("rate limit key must not be empty")
-
-        attempts = self._attempts[key]
-        cutoff = now - timedelta(seconds=self._config.window_seconds)
-        while attempts and attempts[0] <= cutoff:
-            attempts.popleft()
-
-        return attempts
-
-    def _decision(self, attempts: deque[datetime], now: datetime) -> RateLimitDecision:
-        remaining = max(self._config.max_attempts - len(attempts), 0)
-        if remaining > 0:
-            return RateLimitDecision(
-                allowed=True,
-                remaining=remaining,
-                retry_after_seconds=0,
-                reset_at=now + timedelta(seconds=self._config.window_seconds),
-            )
-
-        oldest = attempts[0]
-        reset_at = oldest + timedelta(seconds=self._config.window_seconds)
-        retry_after_seconds = max(int((reset_at - now).total_seconds()), 1)
-        return RateLimitDecision(
-            allowed=False,
             remaining=0,
-            retry_after_seconds=retry_after_seconds,
-            reset_at=reset_at,
+            retry_after_seconds=0,
+            reset_at=now,
         )
+
+    denied: RateLimitDecision | None = None
+    allowed = RateLimitDecision(
+        allowed=True,
+        remaining=0,
+        retry_after_seconds=0,
+        reset_at=now,
+    )
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await _lock_shared_rate_limit_dimensions(session, ordered)
+                await _delete_expired_rate_limit_attempts(session, now=now)
+
+                denial_retry_after = 0
+                denial_reset_at = now
+                remaining_values: list[int] = []
+                reset_values: list[datetime] = []
+                for dimension in ordered:
+                    count, oldest = await _active_attempts(
+                        session,
+                        dimension,
+                        cutoff=cutoff,
+                    )
+                    reset_at = (oldest or now) + timedelta(
+                        seconds=window_seconds
+                    )
+                    if count >= dimension.max_attempts:
+                        retry_after_seconds = max(
+                            int((reset_at - now).total_seconds()),
+                            1,
+                        )
+                        if retry_after_seconds > denial_retry_after:
+                            denial_retry_after = retry_after_seconds
+                            denial_reset_at = reset_at
+                        continue
+                    remaining_values.append(
+                        max(dimension.max_attempts - count - 1, 0)
+                    )
+                    reset_values.append(reset_at)
+
+                if denial_retry_after:
+                    # Rolling back leaves every counter untouched: a denied
+                    # attempt consumes nothing in any dimension.
+                    raise _SharedRateLimitRejected(
+                        RateLimitDecision(
+                            allowed=False,
+                            remaining=0,
+                            retry_after_seconds=denial_retry_after,
+                            reset_at=denial_reset_at,
+                        )
+                    )
+
+                for dimension in ordered:
+                    session.add(
+                        RateLimitAttempt(
+                            scope=dimension.scope,
+                            bucket_key=dimension.bucket_key,
+                            attempted_at=now,
+                            expires_at=now
+                            + timedelta(seconds=window_seconds),
+                        )
+                    )
+                allowed = RateLimitDecision(
+                    allowed=True,
+                    remaining=min(remaining_values) if remaining_values else 0,
+                    retry_after_seconds=0,
+                    reset_at=max(reset_values) if reset_values else now,
+                )
+    except _SharedRateLimitRejected as exc:
+        denied = exc.decision
+    except _STORAGE_ERRORS as exc:
+        logger.warning(
+            "Shared rate-limit storage is unavailable (%s)",
+            type(exc).__name__,
+        )
+        raise SharedRateLimitUnavailable() from None
+
+    if denied is not None:
+        return denied
+    return allowed
+
+
+async def _delete_expired_rate_limit_attempts(
+    session: AsyncSession,
+    *,
+    now: datetime,
+) -> None:
+    """Delete a bounded batch of expired attempt rows.
+
+    The cleanup runs inside the admission transaction, so one request uses
+    one pooled connection. The batch is bounded so the transaction never
+    grows without a limit, and the cleanup never takes a row lock of its
+    own, so the runtime role needs no locking privilege on the table. A
+    denied request rolls the cleanup back with the rest of the transaction;
+    the next request removes the rows again.
+    """
+    expired = (
+        select(RateLimitAttempt.id)
+        .where(RateLimitAttempt.expires_at <= now)
+        .order_by(RateLimitAttempt.expires_at)
+        .limit(_SHARED_RATE_LIMIT_CLEANUP_LIMIT)
+    )
+    await session.execute(
+        delete(RateLimitAttempt).where(
+            RateLimitAttempt.id.in_(expired),
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -157,8 +311,6 @@ _LOGIN_PAIR_KEY_PURPOSE = "login-rate-limit-account-ip"
 
 _IPV6_BUCKET_PREFIX_BITS = 64
 _EXPIRED_BUCKET_CLEANUP_LIMIT = 256
-
-_STORAGE_ERRORS = (SQLAlchemyError, OSError, TimeoutError)
 
 
 class LoginRateLimitError(Exception):

@@ -12,7 +12,12 @@ from sqlalchemy import delete, event, func, select, update
 
 from app.api import privacy as privacy_api
 from app.core.tokens import create_access_token
-from app.db.models.auth import AuthSession, PrivacyAccessCode, PrivacyAccessSession
+from app.db.models.auth import (
+    AuthSession,
+    PrivacyAccessCode,
+    PrivacyAccessSession,
+    RateLimitAttempt,
+)
 from app.db.models.avatar import ProfileAvatar
 from app.db.models.core import (
     AppUser,
@@ -43,8 +48,14 @@ from app.services.privacy_email_service import PrivacyEmailDeliveryError
 
 
 class PrivacySelfServiceAccessTests(unittest.IsolatedAsyncioTestCase):
+
+    async def _clear_shared_rate_limits(self) -> None:
+        """The shared limiter lives in the database, so its budget is reset here."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(RateLimitAttempt))
     async def asyncSetUp(self) -> None:
-        service._privacy_email_rate_limiter = None
+        await self._clear_shared_rate_limits()
         self.marker = uuid4().hex[:12]
         self.now = datetime.now(UTC).replace(microsecond=0)
         self.user_id = uuid4()
@@ -497,7 +508,7 @@ class PrivacySelfServiceAccessTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(created_before_rate_limit, 5)
 
-        service._privacy_email_rate_limiter = None
+        await self._clear_shared_rate_limits()
         with patch(
             "app.services.privacy_access.send_privacy_access_code",
             return_value=EmailSendResult(sent=False, disabled=True),
@@ -508,7 +519,7 @@ class PrivacySelfServiceAccessTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(disabled.status_code, 202)
 
-        service._privacy_email_rate_limiter = None
+        await self._clear_shared_rate_limits()
         with patch(
             "app.services.privacy_access.send_privacy_access_code",
             side_effect=PrivacyEmailDeliveryError("Synthetic provider failure"),
