@@ -205,7 +205,7 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
                 other_engine,
                 expire_on_commit=False,
             )
-            with patch.object(rate_limits, "AsyncSessionLocal", other_sessions):
+            with patch.object(rate_limits, "RateLimitSessionLocal", other_sessions):
                 decision = await self._consume(key)
             self.assertFalse(decision.allowed)
         finally:
@@ -228,7 +228,7 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
                 restarted_engine,
                 expire_on_commit=False,
             )
-            with patch.object(rate_limits, "AsyncSessionLocal", restarted_sessions):
+            with patch.object(rate_limits, "RateLimitSessionLocal", restarted_sessions):
                 decision = await self._consume(key)
             self.assertFalse(decision.allowed)
         finally:
@@ -258,6 +258,45 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
             clock.advance(WINDOW_SECONDS - 100)
             recovered = await self._consume(key, max_attempts=2)
             self.assertTrue(recovered.allowed)
+
+    async def test_admission_timestamp_is_taken_after_the_locks(self) -> None:
+        """The recorded attempt carries the timestamp of its admission.
+
+        A request that waits for the lock of its key must not be recorded
+        with the timestamp it had before the wait, otherwise the window is
+        measured from the wrong moment.
+        """
+        clock = _FrozenClock(datetime(2026, 12, 28, 12, 0, tzinfo=UTC))
+        original_lock = rate_limits._lock_shared_rate_limit_dimensions
+
+        async def contended_lock(session, dimensions):
+            clock.advance(300)
+            await original_lock(session, dimensions)
+
+        key = f"contended-{self.marker}"
+        with (
+            patch.object(rate_limits, "_utcnow", clock),
+            patch.object(
+                rate_limits,
+                "_lock_shared_rate_limit_dimensions",
+                contended_lock,
+            ),
+        ):
+            decision = await self._consume(key)
+        self.assertTrue(decision.allowed)
+
+        async with AsyncSessionLocal() as session:
+            row = await session.scalar(
+                select(RateLimitAttempt).where(
+                    RateLimitAttempt.scope == AUTH_SCOPE,
+                )
+            )
+        assert row is not None
+        self.assertEqual(row.attempted_at, clock.now)
+        self.assertEqual(
+            row.expires_at,
+            clock.now + timedelta(seconds=WINDOW_SECONDS),
+        )
 
     async def test_concurrent_requests_cannot_exceed_the_budget(self) -> None:
         key = f"concurrent-{self.marker}"
@@ -380,6 +419,41 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("shared-", bucket_key)
             self.assertRegex(bucket_key, r"^hmac-sha256-v1:[0-9a-f]{64}$")
 
+    async def test_cleanup_runs_even_when_the_request_is_denied(self) -> None:
+        """A denied request must not roll the cleanup back.
+
+        The cleanup runs in its own transaction, so the expired rows of
+        other keys disappear even when the request itself is denied.
+        """
+        key = f"denied-cleanup-{self.marker}"
+        for _ in range(MAX_ATTEMPTS):
+            self.assertTrue((await self._consume(key)).allowed)
+        self.assertFalse((await self._consume(key)).allowed)
+
+        now = datetime.now(UTC)
+        expired_key = f"expired-{self.marker}"
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    RateLimitAttempt(
+                        scope=AUTH_SCOPE,
+                        bucket_key=expired_key,
+                        attempted_at=now - timedelta(seconds=1000),
+                        expires_at=now - timedelta(seconds=100),
+                    )
+                )
+
+        denied = await self._consume(key)
+        self.assertFalse(denied.allowed)
+
+        async with AsyncSessionLocal() as session:
+            remaining = await session.scalar(
+                select(func.count(RateLimitAttempt.id)).where(
+                    RateLimitAttempt.bucket_key == expired_key,
+                )
+            )
+        self.assertEqual(remaining, 0)
+
     async def test_expired_rows_are_removed_in_bounded_batches(self) -> None:
         now = datetime.now(UTC)
         async with AsyncSessionLocal() as session:
@@ -411,7 +485,7 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
     async def test_storage_failure_fails_closed(self) -> None:
         with patch.object(
             rate_limits,
-            "AsyncSessionLocal",
+            "RateLimitSessionLocal",
             _BrokenSessionFactory(),
         ):
             blocked = await self._post(
@@ -425,7 +499,7 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
     async def test_storage_failure_keeps_the_privacy_flow_silent(self) -> None:
         with patch.object(
             rate_limits,
-            "AsyncSessionLocal",
+            "RateLimitSessionLocal",
             _BrokenSessionFactory(),
         ):
             response = await self._post(
@@ -452,7 +526,7 @@ class SharedRateLimitTests(unittest.IsolatedAsyncioTestCase):
             expire_on_commit=False,
         )
         try:
-            with patch.object(rate_limits, "AsyncSessionLocal", restricted):
+            with patch.object(rate_limits, "RateLimitSessionLocal", restricted):
                 decision = await self._consume(f"runtime-{self.marker}")
             self.assertTrue(decision.allowed)
             self.assertEqual(await self._attempt_count(AUTH_SCOPE), 1)

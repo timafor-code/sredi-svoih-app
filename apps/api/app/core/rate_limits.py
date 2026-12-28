@@ -20,7 +20,7 @@ from app.core.config import Settings, get_settings
 # pseudonymous and purpose separated without duplicating secret handling.
 from app.core.hashids import _hmac_sha256
 from app.db.models.auth import AuthLoginRateLimitBucket, RateLimitAttempt
-from app.db.session import AsyncSessionLocal
+from app.db.session import AsyncSessionLocal, RateLimitSessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +57,22 @@ def _utcnow() -> datetime:
 # a failed business transaction never restores an abuse-control budget, and
 # the budget survives an API restart.
 #
-# Cleanup: expired rows are deleted in bounded batches on limiter traffic.
-# While no traffic arrives the rows stay in place; they never affect an
-# admission and later traffic removes them.
+# Cleanup: expired rows are deleted in bounded batches in a transaction
+# of their own, so a denied request does not roll the cleanup back and an
+# admission never waits for the rows of another request. While no traffic
+# arrives the rows stay in place; they never affect an admission and later
+# traffic removes them.
+#
+# Cardinality: the rows of one key are bounded by the attempts of one
+# window, but the number of keys is not bounded by the limiter. The size of
+# the table therefore follows the request rate and the window length: at
+# most one row per admitted attempt and dimension, and every row is
+# removed once its window closed. The cleanup deletes a bounded batch of
+# expired rows per request, which is more than a request creates, so
+# sustained traffic keeps the table at the steady state of one window
+# instead of letting it grow without bound. Under a flood of unique keys
+# the rows of that window are removed by later traffic, and the index on
+# expires_at keeps the cleanup cheap.
 
 SHARED_RATE_LIMIT_SCOPE_AUTH_EMAIL = "auth_email"
 SHARED_RATE_LIMIT_SCOPE_WEB_REGISTRATION = "web_registration"
@@ -154,15 +167,13 @@ async def consume_shared_rate_limit(
     transaction back and therefore consumes nothing in any dimension. Storage
     failures fail closed with SharedRateLimitUnavailable.
     """
-    now = _utcnow()
-    cutoff = now - timedelta(seconds=window_seconds)
     ordered = sorted(dimensions, key=lambda item: (item.scope, item.bucket_key))
     if not ordered:
         return RateLimitDecision(
             allowed=True,
             remaining=0,
             retry_after_seconds=0,
-            reset_at=now,
+            reset_at=_utcnow(),
         )
 
     denied: RateLimitDecision | None = None
@@ -170,16 +181,21 @@ async def consume_shared_rate_limit(
         allowed=True,
         remaining=0,
         retry_after_seconds=0,
-        reset_at=now,
+        reset_at=_utcnow(),
     )
+    admission_time: datetime | None = None
     try:
-        async with AsyncSessionLocal() as session:
+        async with RateLimitSessionLocal() as session:
             async with session.begin():
                 await _lock_shared_rate_limit_dimensions(session, ordered)
-                await _delete_expired_rate_limit_attempts(session, now=now)
+                # The authoritative timestamp is taken after the locks: a
+                # request that waited for its key must not be recorded with
+                # the timestamp it had before the wait.
+                admission_time = _utcnow()
+                cutoff = admission_time - timedelta(seconds=window_seconds)
 
                 denial_retry_after = 0
-                denial_reset_at = now
+                denial_reset_at = admission_time
                 remaining_values: list[int] = []
                 reset_values: list[datetime] = []
                 for dimension in ordered:
@@ -188,12 +204,12 @@ async def consume_shared_rate_limit(
                         dimension,
                         cutoff=cutoff,
                     )
-                    reset_at = (oldest or now) + timedelta(
+                    reset_at = (oldest or admission_time) + timedelta(
                         seconds=window_seconds
                     )
                     if count >= dimension.max_attempts:
                         retry_after_seconds = max(
-                            int((reset_at - now).total_seconds()),
+                            int((reset_at - admission_time).total_seconds()),
                             1,
                         )
                         if retry_after_seconds > denial_retry_after:
@@ -222,8 +238,8 @@ async def consume_shared_rate_limit(
                         RateLimitAttempt(
                             scope=dimension.scope,
                             bucket_key=dimension.bucket_key,
-                            attempted_at=now,
-                            expires_at=now
+                            attempted_at=admission_time,
+                            expires_at=admission_time
                             + timedelta(seconds=window_seconds),
                         )
                     )
@@ -231,7 +247,9 @@ async def consume_shared_rate_limit(
                     allowed=True,
                     remaining=min(remaining_values) if remaining_values else 0,
                     retry_after_seconds=0,
-                    reset_at=max(reset_values) if reset_values else now,
+                    reset_at=(
+                        max(reset_values) if reset_values else admission_time
+                    ),
                 )
     except _SharedRateLimitRejected as exc:
         denied = exc.decision
@@ -242,36 +260,40 @@ async def consume_shared_rate_limit(
         )
         raise SharedRateLimitUnavailable() from None
 
+    await _delete_expired_rate_limit_attempts(now=admission_time or _utcnow())
     if denied is not None:
         return denied
     return allowed
 
 
-async def _delete_expired_rate_limit_attempts(
-    session: AsyncSession,
-    *,
-    now: datetime,
-) -> None:
+async def _delete_expired_rate_limit_attempts(*, now: datetime) -> None:
     """Delete a bounded batch of expired attempt rows.
 
-    The cleanup runs inside the admission transaction, so one request uses
-    one pooled connection. The batch is bounded so the transaction never
-    grows without a limit, and the cleanup never takes a row lock of its
-    own, so the runtime role needs no locking privilege on the table. A
-    denied request rolls the cleanup back with the rest of the transaction;
-    the next request removes the rows again.
+    The cleanup runs in a transaction of its own on the dedicated pool, so a
+    denied request does not roll it back, an admission never waits for the
+    rows of another request, and the batch stays bounded. A failing cleanup
+    never affects an admission: the rows stay in place and are removed by
+    later traffic.
     """
-    expired = (
-        select(RateLimitAttempt.id)
-        .where(RateLimitAttempt.expires_at <= now)
-        .order_by(RateLimitAttempt.expires_at)
-        .limit(_SHARED_RATE_LIMIT_CLEANUP_LIMIT)
-    )
-    await session.execute(
-        delete(RateLimitAttempt).where(
-            RateLimitAttempt.id.in_(expired),
-        ),
-    )
+    try:
+        async with RateLimitSessionLocal() as session:
+            async with session.begin():
+                expired = (
+                    select(RateLimitAttempt.id)
+                    .where(RateLimitAttempt.expires_at <= now)
+                    .order_by(RateLimitAttempt.expires_at)
+                    .limit(_SHARED_RATE_LIMIT_CLEANUP_LIMIT)
+                )
+                await session.execute(
+                    delete(RateLimitAttempt).where(
+                        RateLimitAttempt.id.in_(expired),
+                    ),
+                )
+    except _STORAGE_ERRORS as exc:
+        logger.warning(
+            "Shared rate-limit cleanup could not run (%s)",
+            type(exc).__name__,
+        )
 
 
 # ---------------------------------------------------------------------------
