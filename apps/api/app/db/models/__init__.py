@@ -39,6 +39,10 @@ from app.db.models.imports import (
     EventImportSource,
 )
 from app.db.models.event_image import EventImage
+from app.db.models.payments import (
+    PaymentAttempt,
+    PaymentRefundOperation,
+)
 from app.db.models.privacy_financial_review import PrivacyFinancialReviewEvidence
 from app.db.models.seating import (
     EventSeatingAssignment,
@@ -92,6 +96,8 @@ __all__ = [
     "LegalAcceptance",
     "LegalDocument",
     "PasswordResetCode",
+    "PaymentAttempt",
+    "PaymentRefundOperation",
     "PrayerActivityLog",
     "PrivacyAccessCode",
     "PrivacyAccessSession",
