@@ -22,13 +22,41 @@ the payment state stays unknown until a status request confirms it.
   documented 4xx status. It says nothing about whether a payment exists and
   it never implies that an existing payment was canceled.
 * ``YooKassaRateLimitError`` - HTTP 429. The request was not processed, so
-  the caller may repeat it later with the same idempotency key. The adapter
+  the caller may repeat it later with the same idempotency key while the
+  provider's idempotency window for that key is still open. The adapter
   never repeats a request by itself.
 * ``YooKassaTransportError`` - the request did not complete. Repeating it
-  with the same idempotency key is safe because the provider deduplicates it.
+  with the same idempotency key is deduplicated by the provider only while
+  that window is still open.
 * ``YooKassaAmbiguousError`` and ``YooKassaProtocolError`` - a server
   error, an undocumented 4xx status, a redirecting response or a response that
   cannot be trusted. The payment state stays unknown.
+
+Idempotency and retry contract
+------------------------------
+The provider guarantees idempotency for a limited window only: idempotence is
+provided for 24 hours after the first request that carried a given
+``Idempotence-Key``. A request repeated after that period is processed as a
+new request, so repeating it can create a second payment.
+
+The adapter neither tracks that window nor repeats a request. The caller owns
+the following obligations:
+
+* Record the moment the first request with a given idempotency key was sent
+  and enforce the 24 hour deadline. After it expires the request must not be
+  repeated.
+* While the window is open, repeat the original request unchanged: the same
+  idempotency key and the same payload, including the amount and the return
+  URL and therefore the same derived operation id. The provider treats a
+  request as a duplicate only when both the key and the data match.
+* Reconcile an ambiguous outcome with a status request rather than retrying
+  by default. The provider states that an HTTP 500 response does not show
+  whether the transaction failed or succeeded, so the payment state has to be
+  read before any further decision is taken.
+* Once the window has expired, an ambiguous outcome can no longer be
+  resolved by repeating the request. The caller has to reconcile the state
+  with a status request or the provider notification, because a late repeat
+  would be processed as a new payment.
 
 Security contract
 -----------------
@@ -152,7 +180,10 @@ class YooKassaError(Exception):
     #: failure never proves that a payment was never created.
     payment_state_known: bool = False
     #: Whether the caller may repeat the identical request later with the same
-    #: idempotency key. The adapter itself never repeats a request.
+    #: idempotency key. The adapter itself never repeats a request. The
+    #: provider only deduplicates such a repeat while its 24 hour idempotency
+    #: window for that key is still open, and only when the payload is
+    #: unchanged.
     retryable: bool = False
 
 
@@ -185,7 +216,9 @@ class YooKassaRateLimitError(YooKassaRejectedError):
     """HTTP 429: the provider throttled this request.
 
     The request was not processed, so the caller may repeat it later with the
-    same idempotency key. The adapter never repeats a request by itself.
+    same idempotency key, provided the provider's 24 hour idempotency window
+    for that key has not expired and the payload is unchanged. The adapter
+    never repeats a request by itself.
     """
 
     retryable = True
@@ -198,8 +231,12 @@ class YooKassaAmbiguousError(YooKassaError):
 class YooKassaTransportError(YooKassaAmbiguousError):
     """The request did not complete, so the payment outcome is unknown.
 
-    Repeating the identical request with the same idempotency key is safe:
-    the provider deduplicates it and no duplicate payment can be created.
+    Repeating the identical request with the same idempotency key is safe
+    only while the provider's 24 hour idempotency window for that key is
+    still open: inside the window the provider deduplicates the repeat, and
+    after it expires the repeat is processed as a new payment and can create
+    a second one. Outside the window the caller has to reconcile the payment
+    state instead of repeating the request.
     """
 
     retryable = True
@@ -337,6 +374,10 @@ class YooKassaClient:
     constructed with explicitly injected credentials so that it can be
     contract-tested against ``httpx.MockTransport`` without any network
     access, environment configuration or merchant account.
+
+    The client never repeats a request and it does not enforce the provider's
+    24 hour idempotency window. Both obligations stay with the caller; see
+    the module docstring for the retry contract.
     """
 
     def __init__(
@@ -389,6 +430,14 @@ class YooKassaClient:
         No retry is attempted under any circumstance: a repeated call with the
         same key is the caller's explicit decision and the provider resolves
         it through the idempotency key.
+
+        The provider only deduplicates a repeat for 24 hours after the first
+        request that carried the key. The caller has to record that moment,
+        enforce the deadline and, while the window is still open, repeat the
+        original request unchanged: the same key, the same amount and the
+        same return URL. Once the window has expired the request must not be
+        repeated, and an ambiguous outcome has to be reconciled with a status
+        request instead.
         """
         validated_amount = _validate_amount_kopecks(amount_kopecks)
         validated_key = self._validate_idempotency_key(idempotency_key)
@@ -438,6 +487,10 @@ class YooKassaClient:
         A failure never implies that the payment was canceled or that it was
         never created: the caller receives an error and the payment state
         stays unknown.
+
+        This is the reconciliation path for an ambiguous outcome, including an
+        outcome whose 24 hour idempotency window has already expired. It only
+        reads state: it never creates a payment and never repeats a request.
         """
         validated_payment_id = self._validate_payment_id(payment_id)
         validated_amount = (
