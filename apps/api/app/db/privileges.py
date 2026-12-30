@@ -171,6 +171,8 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "legal_documents",
     "password_reset_codes",
     "participant_lineage_declarations",
+    "payment_attempts",
+    "payment_refund_operations",
     "privacy_access_codes",
     "privacy_access_sessions",
     "privacy_destruction_evidence",
@@ -197,6 +199,8 @@ ALEMBIC_VERSION_TABLE = "alembic_version"
 # Tables the FastAPI runtime must never be able to reach. The runtime role is
 # not granted any privilege on them and the verification step asserts it.
 RUNTIME_DENIED_TABLES: tuple[str, ...] = (
+    "payment_attempts",
+    "payment_refund_operations",
     "privacy_destruction_evidence",
     "privacy_erasure_notification_outbox",
     "privacy_retained_financial_evidence",

@@ -813,6 +813,56 @@ class DatabaseRoleBoundaryTests(unittest.IsolatedAsyncioTestCase):
             ROLE_BACKUP,
         )
 
+    async def test_the_inert_payment_ledger_is_denied_to_service_roles(self) -> None:
+        """The ledger stays unreachable for the runtime and the erasure worker.
+
+        The ledger is an inert schema in this rollout. Only the backup role
+        may read it, so a logical backup still covers the financial history
+        while no application runtime can write it.
+        """
+        ledger_tables = ("payment_attempts", "payment_refund_operations")
+        for table in ledger_tables:
+            with self.subTest(table=table):
+                self.assertIn(table, privileges.APPLICATION_TABLES)
+                self.assertIn(table, privileges.RUNTIME_DENIED_TABLES)
+                self.assertNotIn(table, privileges.RUNTIME_TABLE_PRIVILEGES)
+                self.assertNotIn(table, privileges.ERASURE_TABLE_PRIVILEGES)
+
+        async with _role_connection(ROLE_MIGRATOR) as connection:
+            for role in (ROLE_RUNTIME, ROLE_ERASURE):
+                for table in ledger_tables:
+                    for verb in _VERBS:
+                        with self.subTest(role=role, table=table, verb=verb):
+                            granted = await connection.scalar(
+                                text(
+                                    "SELECT has_table_privilege("
+                                    ":role, :table, :verb)"
+                                ),
+                                {
+                                    "role": role,
+                                    "table": f"public.{table}",
+                                    "verb": verb,
+                                },
+                            )
+                            self.assertFalse(granted)
+
+        await self._assert_denied(
+            "SELECT * FROM public.payment_attempts",
+            ROLE_RUNTIME,
+        )
+        await self._assert_denied(
+            "SELECT * FROM public.payment_refund_operations",
+            ROLE_ERASURE,
+        )
+
+        async with _role_session(ROLE_BACKUP) as session:
+            for table in ledger_tables:
+                with self.subTest(table=table):
+                    result = await session.execute(
+                        text(f"SELECT count(*) FROM public.{table}")
+                    )
+                    self.assertGreaterEqual(result.scalar(), 0)
+
     async def test_admin_member_deletion_runs_under_the_runtime_role(self) -> None:
         async with _admin_session() as session:
             community = await _seed_community(session, "deletion")
