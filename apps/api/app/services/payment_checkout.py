@@ -63,6 +63,22 @@ The states of an ambiguous attempt
   confirmed and never recorded. Both states require reconciliation, and
   neither of them authorizes a second payment.
 
+The sanitized failures
+----------------------
+A checkout failure never carries a credential, an authorization header, a
+provider payload, a database statement, a database parameter or personal
+information. A database failure is never propagated: the sanitized error
+is raised outside of the database exception handler, so the database
+exception is not retained through the cause or the context of the raised
+error.
+
+The provider payment identity of a persistence failure is backend-only. It
+is never returned to a caller and it is never written to the ledger, so it
+is not durable recovery evidence: when the local state could not be written,
+the local state does not know about the provider payment. An automatic
+recovery is therefore not guaranteed and the operation stays blocked until
+it is reconciled. No reconciliation mechanism is part of this slice.
+
 The idempotency window
 ----------------------
 The provider deduplicates a repeated creation request for 24 hours after
@@ -76,18 +92,28 @@ the recovery path.
 The identity of a checkout
 --------------------------
 A checkout is identified by the purchase it pays for: the authenticated
-user, the event, the occurrence and the participation selection. Every
-registration of that purchase is accounted for, not only the most recent
-one. A repeated checkout of the same purchase reuses the original
-registration, the original capacity hold, the original operation identity
-and the original idempotency key. A purchase with a conflicting selection,
-with several matching registrations or with an open payment operation fails
-closed instead of creating a second purchase.
+user, the event and the occurrence. Every registration of that purchase is
+accounted for, not only the most recent one, and every payment attempt of
+those registrations is read, regardless of the status of the registration
+and regardless of its participation selection.
+
+Financial history is never bypassed. When a payment attempt exists, the
+purchase is never created again: a uniquely matching operation is reused
+and everything else fails closed. A repeated checkout of the same purchase
+reuses the original registration, the original capacity hold, the original
+operation identity and the original idempotency key. An operation of
+another participation, several operations of the same purchase and a
+canceled operation all fail closed instead of creating a second purchase.
 
 A payment attempt is never replaced. A canceled attempt keeps its
 operation identity, its idempotency key and its financial history, and it
 never authorizes a replacement payment, because the release of a hold and
 the policy for a second purchase are not approved yet.
+
+An active registration that was created by a gatewayless flow blocks a
+second purchase as well. The purchase policy for a second registration of
+the same event is not approved yet, so the checkout refuses instead of
+creating one.
 
 Activation blockers
 -------------------
@@ -239,9 +265,9 @@ class CheckoutConfigurationError(PaymentCheckoutError):
 class CheckoutConflictError(PaymentCheckoutError):
     """The request conflicts with an existing financial operation.
 
-    A conflicting participation, several matching registrations, an open
-    payment operation and a canceled payment attempt all fail closed
-    instead of creating a second purchase.
+    An existing payment operation of another participation, several
+    payment operations of the same purchase and a canceled payment
+    attempt all fail closed instead of creating a second purchase.
     """
 
 
@@ -249,7 +275,9 @@ class CheckoutNotPayableError(PaymentCheckoutError):
     """The request is not payable through the provider.
 
     A free registration, a zero due registration and a registration that
-    was created by a gatewayless flow are never sent to the provider.
+    was created by a gatewayless flow are never sent to the provider. An
+    active gatewayless registration also blocks a second purchase, because
+    the purchase policy for a second registration is not approved yet.
     """
 
 
@@ -282,9 +310,15 @@ class CheckoutPersistenceError(PaymentCheckoutError):
     """An accepted provider response could not be persisted.
 
     The attempt keeps its durable ``submitting`` state, so the payment
-    operation stays recoverable and no second payment can be created. The
-    provider payment identity is carried by the error, so the reconciliation
-    path can read the state of the provider payment.
+    operation stays blocked and no second payment can be created for it.
+
+    The provider payment identity is carried by the error for the
+    reconciliation path only. It is backend-only: it is never returned
+    to a caller and it is never written to the ledger. It is not durable
+    recovery evidence, because the local state does not know about the
+    provider payment when the row could not be written. Automatic recovery
+    is therefore not guaranteed and the operation stays blocked until it
+    is reconciled.
     """
 
     def __init__(
@@ -814,11 +848,20 @@ class PaymentCheckoutService:
 
         Every registration of the purchase is accounted for, not only the
         most recent one, and every payment attempt of those registrations
-        is read. An open payment operation of another selection, several
-        matching registrations and a canceled payment attempt of a matching
-        registration fail closed. A registration of another selection
-        without a payment operation is a different purchase: it neither
-        blocks this checkout nor is it reused.
+        is read, regardless of the status of the registration and
+        regardless of its participation selection.
+
+        Financial history is never bypassed. When an attempt exists, the
+        purchase is never created again: a uniquely matching operation is
+        reused and everything else fails closed. A canceled attempt is a
+        financial attempt like any other one, so it is never replaced, it
+        is never reused as the payment of this purchase and a changed
+        selection never bypasses it.
+
+        When no attempt exists, an active registration of the event still
+        blocks a new purchase: the purchase policy for a second
+        registration is not approved yet, so the service refuses instead
+        of creating one.
         """
         registrations = await registrations_service.lock_purchase_registrations(
             session,
@@ -827,61 +870,60 @@ class PaymentCheckoutService:
             occurrence_id=occurrence_id,
             include_inactive=True,
         )
-        matches: list[tuple[EventRegistration, PaymentAttempt | None]] = []
+        operations: list[tuple[EventRegistration, PaymentAttempt, bool]] = []
+        has_active_registration = False
 
         for registration in registrations:
-            snapshot = await registrations_service.load_registration_price_snapshot(
-                session,
-                registration,
-            )
-            same = _same_participation(snapshot.selections, requested)
             attempts = await self._load_attempts(session, registration.id)
-            open_attempt = next(
-                (attempt for attempt in attempts if attempt.state != CANCELED_PAYMENT_STATE),
-                None,
-            )
-            if open_attempt is not None:
-                if not same:
-                    # An unresolved payment operation of another selection is
-                    # never bypassed by a new checkout.
-                    raise CheckoutConflictError(
-                        "another registration of this purchase has an open payment operation"
-                    )
-                matches.append((registration, open_attempt))
-                continue
-            if not same:
-                # A registration of another selection without a payment
-                # operation is a different purchase. It neither blocks this
-                # checkout nor is it reused.
+            if attempts:
+                snapshot = await registrations_service.load_registration_price_snapshot(
+                    session,
+                    registration,
+                )
+                same = _same_participation(snapshot.selections, requested)
+                for attempt in attempts:
+                    operations.append((registration, attempt, same))
                 continue
             if (
                 registration.status
-                not in registrations_service.DUPLICATE_BLOCKING_REGISTRATION_STATUSES
+                in registrations_service.DUPLICATE_BLOCKING_REGISTRATION_STATUSES
             ):
-                # The registration is not active and it carries no open
-                # payment operation, so it does not belong to this purchase.
-                continue
-            if attempts:
-                # Every attempt of the registration was canceled. A canceled
-                # attempt never authorizes a replacement payment.
+                # An active registration without a payment operation was
+                # created by a gatewayless flow.
+                has_active_registration = True
+
+        if len(operations) > 1:
+            raise CheckoutConflictError(
+                "several payment operations of this purchase already exist"
+            )
+        if operations:
+            registration, attempt, same = operations[0]
+            if attempt.state == CANCELED_PAYMENT_STATE:
+                # The provider canceled the payment. The attempt keeps its
+                # operation identity, its idempotency key and its financial
+                # history, and it never authorizes a replacement payment.
                 raise CheckoutConflictError(
                     "the payment attempt of this purchase was canceled; "
                     "a replacement payment is not authorized"
                 )
-            matches.append((registration, None))
-
-        if len(matches) > 1:
-            raise CheckoutConflictError(
-                "several registrations of this purchase match the request"
+            if not same:
+                # The financial operation belongs to another selection, so
+                # it is never reused for this request.
+                raise CheckoutConflictError(
+                    "the payment attempt of this purchase does not match "
+                    "the requested participation"
+                )
+            return registration, attempt
+        if has_active_registration:
+            # An active registration of this event already exists and it is
+            # not payable through the provider. The purchase policy for a
+            # second registration is not approved, so no new purchase is
+            # authorized.
+            raise CheckoutNotPayableError(
+                "an active registration of this event already exists; "
+                "a second purchase is not authorized"
             )
-        if not matches:
-            return None
-        registration, attempt = matches[0]
-        if attempt is None:
-            # The registration was created by a gatewayless flow. It is
-            # never converted into a paid registration.
-            return registration, None
-        return registration, attempt
+        return None
 
     async def _load_attempts(
         self,
@@ -1081,6 +1123,7 @@ class PaymentCheckoutService:
                 )
             raise CheckoutProviderError(message) from None
 
+        persistence_failed = False
         try:
             await self._record_payment(attempt_id, payment, state=state, now=now)
         except CheckoutStateError:
@@ -1088,16 +1131,24 @@ class PaymentCheckoutService:
         except SQLAlchemyError:
             # The provider accepted the payment but the local state could
             # not be written. The attempt keeps its durable submitting state,
-            # so the operation stays recoverable and no second payment can
+            # so the operation stays blocked and no second payment can be
             # be created for it.
+            #
+            # The database exception is not bound to a name and the
+            # sanitized error is raised outside of this handler, so the
+            # database exception, its statement and its parameters are not
+            # retained through the cause or the context of the raised error.
             logger.warning(
                 "the accepted payment response of a payment attempt could not be persisted"
             )
+            persistence_failed = True
+
+        if persistence_failed:
             raise CheckoutPersistenceError(
                 "the accepted provider response could not be persisted; "
                 "the attempt requires reconciliation",
                 provider_payment_id=payment.payment_id,
-            ) from None
+            )
 
         return PaymentCheckoutResult(
             outcome=OUTCOME_PAYMENT_CREATED,

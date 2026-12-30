@@ -67,6 +67,7 @@ from app.services.payment_checkout import (
 from app.services.yookassa import (
     YOOKASSA_PROVIDER_NAME,
     YooKassaClient,
+    YooKassaError,
     YooKassaPayment,
     YooKassaPaymentStatus,
     YooKassaTransportError,
@@ -74,6 +75,9 @@ from app.services.yookassa import (
 )
 
 _RETURN_ORIGIN = "https://payments.example.invalid"
+#: A marker that only ever exists inside a database failure. A sanitized
+#: checkout error must not retain it.
+_DB_FAILURE_MARKER = "PAYMENT-LEDGER-PARAMETER-MARKER"
 _MERCHANT_ID = "shop-123456"
 _CONFIRMATION_URL = "https://yookassa.example.invalid/checkout/abc123"
 _PROVIDER_PAYMENT_ID = "pay-abc-123"
@@ -193,6 +197,26 @@ def _provider_body(
     }
 
 
+def _exception_chain(error: BaseException) -> list[BaseException]:
+    """Return the exception chain of an error through cause and context."""
+    chain: list[BaseException] = []
+    current: BaseException | None = error
+    while current is not None:
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+def _traceback_frames(error: BaseException) -> list[Any]:
+    """Return the frames of the traceback of an error."""
+    frames: list[Any] = []
+    traceback = error.__traceback__
+    while traceback is not None:
+        frames.append(traceback.tb_frame)
+        traceback = traceback.tb_next
+    return frames
+
+
 class _FailingSession:
     """A session whose transaction cannot be started.
 
@@ -200,9 +224,16 @@ class _FailingSession:
     usable, so the test can still read the committed rows of the ledger.
     """
 
-    def __init__(self, inner: AsyncSession, *, fail: bool) -> None:
+    def __init__(
+        self,
+        inner: AsyncSession,
+        *,
+        fail: bool,
+        error: BaseException | None = None,
+    ) -> None:
         self._inner = inner
         self._fail = fail
+        self._error = error
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -216,21 +247,38 @@ class _FailingSession:
 
     def begin(self) -> Any:
         if self._fail:
-            raise SQLAlchemyError("the local state could not be written")
+            if self._error is not None:
+                raise self._error
+            raise SQLAlchemyError(
+                "the local state could not be written: "
+                "UPDATE payment_attempts SET state = :state "
+                f"parameters {{'state': '{_DB_FAILURE_MARKER}'}}"
+            )
         return self._inner.begin()
 
 
 class _FailingSessionFactory:
     """A session factory that fails on one chosen session."""
 
-    def __init__(self, inner: Any, *, fail_on_call: int) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        fail_on_call: int,
+        error: BaseException | None = None,
+    ) -> None:
         self._inner = inner
         self._fail_on_call = fail_on_call
+        self._error = error
         self.calls = 0
 
     def __call__(self) -> Any:
         self.calls += 1
-        return _FailingSession(self._inner(), fail=self.calls == self._fail_on_call)
+        return _FailingSession(
+            self._inner(),
+            fail=self.calls == self._fail_on_call,
+            error=self._error,
+        )
 
 
 class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
@@ -671,6 +719,24 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
                 )
                 assert event is not None
                 event.registration_mode = mode
+
+    async def _set_registration_status(
+        self,
+        registration_id: UUID,
+        status: str,
+    ) -> None:
+        """Change the status of a registration without touching its rows."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                stored = await session.scalar(
+                    select(EventRegistration).where(
+                        EventRegistration.id == registration_id
+                    )
+                )
+                assert stored is not None
+                stored.status = status
+                stored.cancelled_at = self.now
+                stored.updated_at = self.now
 
     async def _create_option(
         self,
@@ -1794,7 +1860,7 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(await self._registrations()), 1)
         self.assertEqual(len(await self._reservations()), 1)
 
-    async def test_the_matching_registration_is_found_when_a_newer_one_exists(
+    async def test_an_older_matching_payment_is_reused_despite_a_newer_registration(
         self,
     ):
         other_option_id = await self._create_option(price_amount=2500)
@@ -1808,14 +1874,22 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
         # a different selection. The matching registration is the older
         # one, so it is only found when every registration is accounted for.
         await self._create_registration_with_option(other_option_id)
+        reservations_before = await self._reservations()
 
         repeated = await self._checkout(service)
 
         self.assertEqual(repeated.outcome, OUTCOME_PAYMENT_EXISTING)
         self.assertEqual(repeated.attempt_id, first.attempt_id)
         self.assertEqual(repeated.registration_id, original.id)
+        self.assertEqual(repeated.idempotency_key, first.idempotency_key)
+        # The older payment is reused: no second provider request, no
+        # second attempt and no additional capacity reservation.
         self.assertEqual(len(provider.calls), 1)
         self.assertEqual(len(await self._attempts()), 1)
+        self.assertEqual(
+            len(await self._reservations()),
+            len(reservations_before),
+        )
         # The original registration is not duplicated and the newer one is
         # never converted into a paid registration.
         self.assertEqual(len(await self._registrations()), 2)
@@ -1831,17 +1905,7 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
 
         # The registration is canceled while its payment operation stays
         # unresolved.
-        async with AsyncSessionLocal() as session:
-            async with session.begin():
-                stored = await session.scalar(
-                    select(EventRegistration).where(
-                        EventRegistration.id == registration.id
-                    )
-                )
-                assert stored is not None
-                stored.status = "cancelled"
-                stored.cancelled_at = self.now
-                stored.updated_at = self.now
+        await self._set_registration_status(registration.id, "cancelled")
 
         result = await self._checkout(service)
 
@@ -2093,6 +2157,219 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.calls, [])
         self.assertEqual(await self._attempts(), [])
 
+    # a canceled payment is never bypassed --------------------------
+
+    async def test_a_canceled_payment_of_another_selection_is_never_bypassed(
+        self,
+    ):
+        other_option_id = await self._create_option(price_amount=2500)
+        provider = _StubProvider(status=YooKassaPaymentStatus.CANCELED)
+        service = self._service(provider)
+
+        first = await self._checkout(service)
+        self.assertEqual(first.attempt_state, "canceled")
+
+        with self.assertRaises(CheckoutConflictError):
+            await self._checkout(
+                service,
+                payload=self._payload(option_id=other_option_id),
+            )
+
+        # The canceled attempt is never replaced and a changed selection
+        # never bypasses it: no second provider request, no second attempt
+        # and no additional capacity reservation.
+        attempts = await self._attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].id, first.attempt_id)
+        self.assertEqual(attempts[0].state, "canceled")
+        self.assertEqual(attempts[0].operation_id, first.operation_id)
+        self.assertEqual(attempts[0].idempotency_key, first.idempotency_key)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._registrations()), 1)
+        self.assertEqual(len(await self._reservations()), 1)
+
+    async def test_a_canceled_payment_survives_the_cancellation_of_its_registration(
+        self,
+    ):
+        provider = _StubProvider(status=YooKassaPaymentStatus.CANCELED)
+        service = self._service(provider)
+
+        first = await self._checkout(service)
+
+        await self._set_registration_status(first.registration_id, "cancelled")
+
+        with self.assertRaises(CheckoutConflictError):
+            await self._checkout(service)
+
+        # The canceled attempt is inspected regardless of the status of
+        # its registration.
+        attempts = await self._attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].state, "canceled")
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._registrations()), 1)
+        self.assertEqual(len(await self._reservations()), 1)
+
+    async def test_a_canceled_payment_of_another_selection_is_never_bypassed_after_the_deadline(
+        self,
+    ):
+        clock = _FakeClock(self.now)
+        other_option_id = await self._create_option(price_amount=2500)
+        provider = _StubProvider(status=YooKassaPaymentStatus.CANCELED)
+        service = self._service(provider, clock=clock)
+
+        await self._checkout(service)
+
+        clock.move_to(self.now + timedelta(hours=25))
+
+        with self.assertRaises(CheckoutConflictError):
+            await self._checkout(
+                service,
+                payload=self._payload(option_id=other_option_id),
+            )
+
+        # The closed idempotency window never authorizes a new payment.
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._attempts()), 1)
+        self.assertEqual(len(await self._registrations()), 1)
+        self.assertEqual(len(await self._reservations()), 1)
+
+    async def test_a_canceled_payment_is_never_bypassed_after_the_deadline_and_a_canceled_registration(
+        self,
+    ):
+        clock = _FakeClock(self.now)
+        provider = _StubProvider(status=YooKassaPaymentStatus.CANCELED)
+        service = self._service(provider, clock=clock)
+
+        first = await self._checkout(service)
+        await self._set_registration_status(first.registration_id, "rejected")
+
+        clock.move_to(self.now + timedelta(hours=25))
+
+        with self.assertRaises(CheckoutConflictError):
+            await self._checkout(service)
+
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._attempts()), 1)
+        self.assertEqual(len(await self._registrations()), 1)
+        self.assertEqual(len(await self._reservations()), 1)
+
+    # an active gatewayless registration blocks a second purchase -------
+
+    async def test_an_active_gatewayless_registration_blocks_a_second_purchase(
+        self,
+    ):
+        other_option_id = await self._create_option(price_amount=2500)
+        registration = await self._create_registration_with_option(other_option_id)
+        self.assertEqual(registration.status, "confirmed")
+
+        provider = _StubProvider()
+        service = self._service(provider)
+        reservations_before = await self._reservations()
+        self.assertEqual(len(reservations_before), 1)
+
+        with self.assertRaises(CheckoutNotPayableError):
+            await self._checkout(service)
+
+        # The purchase policy for a second registration is not approved,
+        # so no provider request, no payment attempt and no additional
+        # capacity reservation are created.
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(await self._attempts(), [])
+        self.assertEqual(
+            len(await self._reservations()),
+            len(reservations_before),
+        )
+        self.assertEqual(len(await self._registrations()), 1)
+
+    # a failure never retains the original exception --------------------
+
+    async def test_a_persistence_failure_does_not_retain_the_database_error(
+        self,
+    ):
+        provider = _StubProvider()
+        factory = _FailingSessionFactory(AsyncSessionLocal, fail_on_call=3)
+        service = self._service(provider, session_factory=factory)
+
+        with self.assertRaises(CheckoutPersistenceError) as context:
+            await self._checkout(service)
+
+        error = context.exception
+        # The database exception is not retained through the cause or the
+        # context of the sanitized error, and its statement and its
+        # parameters are not reachable through the traceback either.
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        self.assertEqual(len(_exception_chain(error)), 1)
+        self.assertNotIn(_DB_FAILURE_MARKER, str(error))
+        for frame in _traceback_frames(error):
+            for value in frame.f_locals.values():
+                self.assertNotIsInstance(value, SQLAlchemyError)
+                self.assertNotIn(_DB_FAILURE_MARKER, repr(value))
+
+        # The provider payment identity is backend-only. It was not
+        # persisted, so it is not durable recovery evidence.
+        self.assertEqual(error.provider_payment_id, _PROVIDER_PAYMENT_ID)
+        attempts = await self._attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertIsNone(attempts[0].provider_payment_id)
+
+    async def test_a_cancelled_persistence_keeps_its_cancellation_semantics(
+        self,
+    ):
+        provider = _StubProvider()
+        factory = _FailingSessionFactory(
+            AsyncSessionLocal,
+            fail_on_call=3,
+            error=asyncio.CancelledError(),
+        )
+        service = self._service(provider, session_factory=factory)
+
+        with self.assertRaises(asyncio.CancelledError):
+            await self._checkout(service)
+
+        # A cancellation is never converted into a persistence failure and
+        # the attempt keeps its durable submitted state.
+        attempts = await self._attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].state, "submitting")
+        self.assertEqual(len(provider.calls), 1)
+
+    async def test_a_provider_failure_does_not_retain_the_provider_error(self):
+        async def fail() -> None:
+            raise YooKassaTransportError("the request did not complete")
+
+        provider = _StubProvider(before_return=fail)
+        service = self._service(provider)
+
+        with self.assertRaises(CheckoutProviderError) as context:
+            await self._checkout(service)
+
+        error = context.exception
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        self.assertEqual(len(_exception_chain(error)), 1)
+        self.assertNotIn("the request did not complete", str(error))
+        for frame in _traceback_frames(error):
+            for value in frame.f_locals.values():
+                self.assertNotIsInstance(value, YooKassaError)
+
+    def test_the_provider_identity_of_a_persistence_failure_is_backend_only(self):
+        documentation = " ".join((CheckoutPersistenceError.__doc__ or "").split())
+        self.assertIn("backend-only", documentation)
+        self.assertIn("not durable recovery evidence", documentation)
+        self.assertIn(
+            "Automatic recovery is therefore not guaranteed",
+            documentation,
+        )
+        self.assertIn("stays blocked", documentation)
+
+        module_documentation = " ".join((checkout_module.__doc__ or "").split())
+        self.assertIn("not durable recovery evidence", module_documentation)
+        self.assertIn(
+            "raised outside of the database exception handler",
+            module_documentation,
+        )
     # pending helpers ---------------------------------------------------
 
     async def _create_pending_registration(self) -> EventRegistration:
