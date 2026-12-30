@@ -554,6 +554,14 @@ class PaymentAttemptLedgerTests(unittest.IsolatedAsyncioTestCase):
             refunds["checks"],
         )
         self.assertIn(
+            "payment_refund_operations_operation_id_version_check",
+            refunds["checks"],
+        )
+        self.assertIn(
+            "payment_refund_operations_operation_id_variant_check",
+            refunds["checks"],
+        )
+        self.assertIn(
             ("payment_attempts", ("id", "amount_kopecks", "currency"), "RESTRICT"),
             refunds["foreign_keys"],
         )
@@ -870,6 +878,34 @@ class PaymentAttemptLedgerTests(unittest.IsolatedAsyncioTestCase):
         foreign_operation_id = UUID(operation_id_for_idempotency_key(_key("foreign")))
         attempt = await self._insert_attempt(operation_id=foreign_operation_id)
         self.assertEqual(attempt.operation_id, foreign_operation_id)
+
+    async def test_a_refund_operation_identity_must_be_a_uuid_version_5(self) -> None:
+        """A refund operation identity is a UUID version 5 as well."""
+        attempt = await self._insert_attempt(state="succeeded")
+        with self.assertRaises(IntegrityError) as caught:
+            await self._insert_refund(attempt, operation_id=uuid4())
+        self._assert_violation(
+            caught.exception,
+            sqlstate="23514",
+            constraint="payment_refund_operations_operation_id_version_check",
+        )
+
+    async def test_a_refund_operation_identity_must_use_the_standard_variant(self) -> None:
+        """A refund operation identity uses the standard variant as well.
+
+        The version nibble stays valid, only the variant nibble is
+        changed, so the refusal can only come from the variant.
+        """
+        attempt = await self._insert_attempt(state="succeeded")
+        canonical = UUID(operation_id_for_idempotency_key(_key("refund-variant")))
+        wrong_variant = UUID(int=canonical.int | (0xC000 << 48))
+        with self.assertRaises(IntegrityError) as caught:
+            await self._insert_refund(attempt, operation_id=wrong_variant)
+        self._assert_violation(
+            caught.exception,
+            sqlstate="23514",
+            constraint="payment_refund_operations_operation_id_variant_check",
+        )
 
     async def test_duplicate_provider_payment_identity_is_rejected(self) -> None:
         provider_payment_id = _provider_identifier()
@@ -1417,8 +1453,10 @@ class PaymentAttemptLedgerTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_a_usable_return_target_path_is_required(self) -> None:
+        """Only a canonical internal path is a usable return target."""
         for path in (
             "",
+            "/",
             "web/registration/payment-return",
             "/web/registration/payment-return?next=https://evil.invalid",
             "/web/registration/payment-return#fragment",
@@ -1426,6 +1464,20 @@ class PaymentAttemptLedgerTests(unittest.IsolatedAsyncioTestCase):
             "/web/../admin/payment-return",
             "/web/registration/payment return",
             "/" + "a" * 512,
+            # A network path reference leaves the internal route space.
+            "//evil.invalid/payment-return",
+            # An empty segment and a trailing slash are not canonical.
+            "/web//registration/payment-return",
+            "/web/registration/payment-return/",
+            # A backslash is not a path separator of the internal routes.
+            "/web\\registration\\payment-return",
+            # A percent-encoded sequence can hide a traversal.
+            "/web/registration/%2e%2e/payment-return",
+            # A control character can hide a truncated path.
+            "/web/registration/payment\x01return",
+            # A relative segment is not canonical.
+            "/web/./registration/payment-return",
+            "/web/.hidden/payment-return",
         ):
             with self.subTest(path=path):
                 with self.assertRaises(IntegrityError) as caught:
@@ -1435,6 +1487,30 @@ class PaymentAttemptLedgerTests(unittest.IsolatedAsyncioTestCase):
                     sqlstate="23514",
                     constraint="payment_attempts_return_target_path_check",
                 )
+
+    async def test_the_canonical_payment_return_path_is_accepted(self) -> None:
+        """The intended server-owned payment return path stays usable."""
+        attempt = await self._insert_attempt(
+            return_target_path="/web/registration/payment-return",
+        )
+        self.assertEqual(
+            attempt.return_target_path,
+            "/web/registration/payment-return",
+        )
+
+    async def test_the_database_does_not_claim_the_origin_validation(self) -> None:
+        """The ledger stores a digest, it does not verify the origin.
+
+        The trusted origin of the return URL and the exact comparison of
+        the return URL with the stored digest are runtime invariants. The
+        database accepts any well formed digest, so this test fails as
+        soon as the database starts to enforce the origin itself.
+        """
+        digest = hashlib.sha256(
+            b"https://evil.invalid/web/registration/payment-return"
+        ).hexdigest()
+        attempt = await self._insert_attempt(return_url_sha256=digest)
+        self.assertEqual(attempt.return_url_sha256, digest)
 
     async def test_a_return_url_digest_is_required(self) -> None:
         for digest in ("", "not-a-digest", hashlib.sha256(b"x").hexdigest().upper()):

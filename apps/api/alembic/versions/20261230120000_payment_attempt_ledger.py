@@ -27,6 +27,12 @@ The database enforces the financial contract of the ledger itself:
   back to. The ledger stores a server-owned path and a digest of the exact
   return URL, never a confirmation URL, a token, a user-provided redirect
   destination or a raw provider payload.
+* The stored return path is a canonical internal path: exactly one leading
+  slash, no empty segment, no trailing slash and only unreserved path
+  characters. A network path reference, a backslash, a percent-encoded
+  sequence, a control character, a query string, a fragment, a scheme
+  separator and a traversal sequence are refused, so the path can never
+  point outside the internal route space.
 
 Reversibility
 -------------
@@ -42,9 +48,10 @@ The database proves that an operation identity is a UUID version 5. It
 cannot prove that the identity was derived from the idempotency key of the
 same row, because that derivation would need a PostgreSQL extension that
 this ledger does not depend on. The derivation, the cancellation of a
-submitted operation after an authoritative provider verification and the
-fail-closed reconstruction of the original request are obligations of the
-future write service.
+submitted operation after an authoritative provider verification, the
+fail-closed reconstruction of the original request, the validation of the
+trusted origin of the return URL and the verification of the exact return
+URL against the stored digest are obligations of the future write service.
 
 Revision ID: 20261230120000
 Revises: 20261228120000
@@ -115,13 +122,25 @@ _RETURN_TARGET_VERSION_CHECK = "return_target_version = 1"
 _RETURN_TARGET_KIND_CHECK = (
     "return_target_kind IN ('event_registration_payment_return')"
 )
+# The return target is a server-owned path, never a full URL and never a
+# user-provided destination. The path has to be a canonical internal path:
+# exactly one leading slash, no empty segment, no trailing slash and only
+# unreserved path characters. Everything that could leave the internal
+# route space is refused: a network path reference, a backslash, a
+# percent-encoded sequence, a control character, a query string, a
+# fragment, a scheme separator and a traversal sequence.
 _RETURN_TARGET_PATH_CHECK = (
-    "char_length(return_target_path) BETWEEN 1 AND 512 AND "
-    "return_target_path LIKE '/%' AND "
-    "return_target_path NOT LIKE '%?%' AND "
-    "return_target_path NOT LIKE '%#%' AND "
-    "return_target_path NOT LIKE '%://%' AND "
-    "return_target_path NOT LIKE '%..%' AND "
+    "char_length(return_target_path) BETWEEN 2 AND 512 AND "
+    "return_target_path ~ '^/[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)*$' AND "
+    "position('//' in return_target_path) = 0 AND "
+    "position('..' in return_target_path) = 0 AND "
+    "position('/.' in return_target_path) = 0 AND "
+    "position('%' in return_target_path) = 0 AND "
+    "position('?' in return_target_path) = 0 AND "
+    "position('#' in return_target_path) = 0 AND "
+    "position(':' in return_target_path) = 0 AND "
+    "position(chr(92) in return_target_path) = 0 AND "
+    "return_target_path !~ '[[:cntrl:]]' AND "
     "return_target_path !~ '[[:space:]]'"
 )
 _RETURN_URL_DIGEST_CHECK = "return_url_sha256 ~ '^[0-9a-f]{64}$'"
@@ -418,6 +437,14 @@ def upgrade() -> None:
         sa.CheckConstraint(
             _REFUND_PROVIDER_ID_REQUIRED_CHECK,
             name="payment_refund_operations_provider_refund_id_required_check",
+        ),
+        sa.CheckConstraint(
+            "substring(operation_id::text, 15, 1) = '5'",
+            name="payment_refund_operations_operation_id_version_check",
+        ),
+        sa.CheckConstraint(
+            "substring(operation_id::text, 20, 1) IN ('8', '9', 'a', 'b')",
+            name="payment_refund_operations_operation_id_variant_check",
         ),
         sa.ForeignKeyConstraint(
             ["payment_attempt_id", "amount_kopecks", "currency"],
