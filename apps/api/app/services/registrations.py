@@ -83,6 +83,32 @@ class RegistrationWriteResult:
     created: bool
 
 
+@dataclass(frozen=True)
+class RegistrationSelectionSnapshot:
+    """One persisted participation option selection of a registration.
+
+    The values are the exact integers that were stored with the
+    registration, so a caller can derive a payable amount from trusted
+    server state alone.
+    """
+
+    option_id: UUID | None
+    quantity: int
+    unit_price_amount: int
+    total_amount: int
+    currency: str
+    is_donation: bool
+
+
+@dataclass(frozen=True)
+class RegistrationPriceSnapshot:
+    """The server-owned price snapshot of a registration."""
+
+    selections: tuple[RegistrationSelectionSnapshot, ...]
+    amount_rubles: int
+    currency: str | None
+
+
 @asynccontextmanager
 async def _transaction_scope(session: AsyncSession) -> AsyncIterator[None]:
     if session.in_transaction():
@@ -314,6 +340,40 @@ async def _same_free_participation(
         and len(submitted_options) == len(submitted_selections)
         and existing_options == submitted_options
     )
+
+
+async def _lock_matching_registration(
+    session: AsyncSession,
+    *,
+    event_id: UUID,
+    user_id: UUID,
+    occurrence_id: UUID | None,
+    prepared_selections: Sequence[_PreparedSelection],
+    seats_count: int,
+) -> EventRegistration | None:
+    """Return the locked active registration with the same participation.
+
+    This is the canonical duplicate lookup. The payment checkout uses it to
+    reuse the registration of an existing checkout instead of creating a
+    second registration for the same purchase. A registration with a
+    different participation is not a match.
+    """
+    existing = await _lock_existing_active_registration(
+        session,
+        event_id=event_id,
+        user_id=user_id,
+        occurrence_id=occurrence_id,
+    )
+    if existing is None:
+        return None
+    if not await _same_free_participation(
+        session,
+        registration=existing,
+        submitted_selections=prepared_selections,
+        seats_count=seats_count,
+    ):
+        return None
+    return existing
 
 
 async def _classify_free_duplicate(
@@ -723,6 +783,7 @@ async def _create_registration(
     prepared_selections: Sequence[_PreparedSelection],
     reservation_drafts: Sequence[_CapacityReservationDraft],
     seats_count: int,
+    confirm: bool = True,
 ) -> EventRegistration:
     now = _now()
     registration = EventRegistration(
@@ -740,7 +801,11 @@ async def _create_registration(
         payment_status=_initial_payment_status(event),
         payment_id=None,
     )
-    confirm_registration(registration, now=now)
+    # The payment-required flow creates a pending registration and keeps
+    # the confirmation for the separately approved confirmation contract.
+    # The default keeps the canonical behaviour of this service.
+    if confirm:
+        confirm_registration(registration, now=now)
     session.add(registration)
     await session.flush()
 
@@ -1003,8 +1068,20 @@ async def register_user_for_event(
     source_channel: str,
     member_community_ids: Sequence[UUID] = (),
     allow_closed_registration: bool = False,
+    confirm_registration_immediately: bool = True,
+    reuse_matching_registration: bool = False,
 ) -> RegistrationWriteResult:
-    """Create or return a registration inside the caller's transaction."""
+    """Create or return a registration inside the caller's transaction.
+
+    The confirmation flag keeps the canonical behaviour: the registration is
+    confirmed as part of its creation. The payment-required flow creates a
+    pending registration instead and leaves the confirmation to the
+    separately approved confirmation contract.
+
+    The reuse flag returns the existing registration of the same purchase
+    instead of creating a second one. It is used by the payment checkout,
+    which must never create two registrations for one payment.
+    """
     if source_channel not in {"mobile", "public_web", "admin"}:
         raise ValueError("unsupported registration source channel")
 
@@ -1038,6 +1115,21 @@ async def register_user_for_event(
     if existing_registration is not None:
         return RegistrationWriteResult(registration=existing_registration, created=False)
 
+    if reuse_matching_registration:
+        matching_registration = await _lock_matching_registration(
+            session,
+            event_id=event.id,
+            user_id=user.id,
+            occurrence_id=occurrence.id if occurrence is not None else None,
+            prepared_selections=prepared_selections,
+            seats_count=seats_count,
+        )
+        if matching_registration is not None:
+            return RegistrationWriteResult(
+                registration=matching_registration,
+                created=False,
+            )
+
     await _enforce_capacity(
         session,
         event=event,
@@ -1056,8 +1148,45 @@ async def register_user_for_event(
         prepared_selections=prepared_selections,
         reservation_drafts=reservation_drafts,
         seats_count=seats_count,
+        confirm=confirm_registration_immediately,
     )
     return RegistrationWriteResult(registration=registration, created=True)
+
+
+async def load_registration_price_snapshot(
+    session: AsyncSession,
+    registration: EventRegistration,
+) -> RegistrationPriceSnapshot:
+    """Load the persisted price snapshot of a registration.
+
+    The snapshot is the trusted source of a payable amount: it holds the
+    price that was stored with the registration, never a price that a
+    client supplied. The amounts are exact integer rubles, so a caller can
+    convert them to integer kopecks without floating point arithmetic.
+    """
+    rows = list(
+        await session.scalars(
+            select(EventRegistrationOptionSelection)
+            .where(EventRegistrationOptionSelection.registration_id == registration.id)
+            .order_by(EventRegistrationOptionSelection.id),
+        ),
+    )
+    selections = tuple(
+        RegistrationSelectionSnapshot(
+            option_id=row.option_id,
+            quantity=row.quantity,
+            unit_price_amount=row.unit_price_amount,
+            total_amount=row.total_amount,
+            currency=row.currency,
+            is_donation=row.is_donation,
+        )
+        for row in rows
+    )
+    return RegistrationPriceSnapshot(
+        selections=selections,
+        amount_rubles=sum(row.total_amount for row in selections),
+        currency=selections[0].currency if selections else None,
+    )
 
 
 async def cancel_future_free_registrations_for_erasure(
