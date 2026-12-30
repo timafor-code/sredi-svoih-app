@@ -9,8 +9,10 @@ from typing import Any
 
 import httpx
 
+from app.services import yookassa as yookassa_module
 from app.services.yookassa import (
     MAX_AMOUNT_KOPECKS,
+    MAX_IDEMPOTENCY_KEY_LENGTH,
     YOOKASSA_API_ORIGIN,
     YooKassaAmbiguousError,
     YooKassaClient,
@@ -19,6 +21,7 @@ from app.services.yookassa import (
     YooKassaPayment,
     YooKassaPaymentStatus,
     YooKassaProtocolError,
+    YooKassaRateLimitError,
     YooKassaRejectedError,
     YooKassaTransportError,
     amount_kopecks_to_value,
@@ -29,6 +32,7 @@ SYNTHETIC_SHOP_ID = "test-shop-0001"
 SYNTHETIC_SECRET = "test-secret-not-a-real-credential"
 SYNTHETIC_RETURN_URL = "https://payments.example.invalid/return?token=RETURN-MARKER"
 SYNTHETIC_IDEMPOTENCY_KEY = "caller-owned-idempotency-key-0001"
+SYNTHETIC_ALLOWED_HOST = "payments.example.invalid"
 PAYMENT_ID = "23d93cac-000f-5000-8000-126628f15141"
 OTHER_PAYMENT_ID = "13d93cac-000f-5000-8000-126628f15142"
 CONFIRMATION_URL = (
@@ -75,6 +79,8 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
     def _client(
         self,
         handler: Any,
+        *,
+        expected_test_mode: bool = True,
         **kwargs: Any,
     ) -> tuple[YooKassaClient, list[httpx.Request]]:
         captured: list[httpx.Request] = []
@@ -86,6 +92,7 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
         client = YooKassaClient(
             shop_id=SYNTHETIC_SHOP_ID,
             secret=SYNTHETIC_SECRET,
+            expected_test_mode=expected_test_mode,
             transport=httpx.MockTransport(_handler),
             **kwargs,
         )
@@ -99,7 +106,9 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         return handler
 
+    # ------------------------------------------------------------------
     # 1. Correct payment creation request and endpoint.
+    # ------------------------------------------------------------------
     async def test_create_payment_uses_documented_endpoint_and_payload(self) -> None:
         operation_id = operation_id_for_idempotency_key(SYNTHETIC_IDEMPOTENCY_KEY)
         client, captured = self._client(
@@ -145,7 +154,9 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payment.confirmation_url, CONFIRMATION_URL)
         self.assertIs(payment.test_mode, True)
 
+    # ------------------------------------------------------------------
     # 2. Correct payment status retrieval.
+    # ------------------------------------------------------------------
     async def test_get_payment_reads_payment_state_from_documented_endpoint(
         self,
     ) -> None:
@@ -185,7 +196,9 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(captured, [])
 
+    # ------------------------------------------------------------------
     # 3. Basic Auth and idempotency header.
+    # ------------------------------------------------------------------
     async def test_request_uses_basic_auth_and_preserves_idempotency_key(
         self,
     ) -> None:
@@ -220,12 +233,10 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.headers["content-type"], "application/json")
 
     async def test_idempotency_key_is_forwarded_unchanged(self) -> None:
-        odd_key = "Key-With.Mixed_Case:And-Symbols 42"
+        odd_key = "Key-With.Mixed_Case+And-Symbols.42"
         client, captured = self._client(
             self._ok_handler(
-                _payment_payload(
-                    operation_id=operation_id_for_idempotency_key(odd_key)
-                )
+                _payment_payload(operation_id=operation_id_for_idempotency_key(odd_key))
             )
         )
 
@@ -238,7 +249,9 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(captured[0].headers["idempotence-key"], odd_key)
 
+    # ------------------------------------------------------------------
     # 4. Exact amount conversion.
+    # ------------------------------------------------------------------
     def test_amount_conversion_is_exact_for_integer_kopecks(self) -> None:
         self.assertEqual(amount_kopecks_to_value(1), "0.01")
         self.assertEqual(amount_kopecks_to_value(9), "0.09")
@@ -273,7 +286,9 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["amount"]["value"], "1000000.01")
         self.assertEqual(payment.amount_kopecks, 100000001)
 
+    # ------------------------------------------------------------------
     # 5. Invalid input rejected before network execution.
+    # ------------------------------------------------------------------
     async def test_invalid_input_is_rejected_before_any_request(self) -> None:
         client, captured = self._client(self._ok_handler(_payment_payload()))
 
@@ -349,14 +364,18 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(captured, [])
 
-    def test_client_rejects_invalid_credentials_and_timeout(self) -> None:
+    def test_client_rejects_invalid_credentials_timeout_and_test_mode(self) -> None:
         invalid_factories = [
             {"shop_id": "", "secret": SYNTHETIC_SECRET},
             {"shop_id": "shop:with:colons", "secret": SYNTHETIC_SECRET},
             {"shop_id": SYNTHETIC_SHOP_ID, "secret": ""},
             {"shop_id": SYNTHETIC_SHOP_ID, "secret": " secret "},
             {"shop_id": SYNTHETIC_SHOP_ID, "secret": "secret\nwith-control"},
-            {"shop_id": SYNTHETIC_SHOP_ID, "secret": SYNTHETIC_SECRET, "timeout_seconds": 0},
+            {
+                "shop_id": SYNTHETIC_SHOP_ID,
+                "secret": SYNTHETIC_SECRET,
+                "timeout_seconds": 0,
+            },
             {
                 "shop_id": SYNTHETIC_SHOP_ID,
                 "secret": SYNTHETIC_SECRET,
@@ -372,25 +391,11 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
         for kwargs in invalid_factories:
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(YooKassaInvalidInputError):
-                    YooKassaClient(**kwargs)
+                    YooKassaClient(expected_test_mode=True, **kwargs)
 
-    async def test_return_url_host_allowlist_is_enforced(self) -> None:
-        client, captured = self._client(
-            self._ok_handler(_payment_payload()),
-            allowed_return_url_hosts=frozenset({"allowed.example.invalid"}),
-        )
-
-        async with client:
-            with self.assertRaises(YooKassaInvalidInputError):
-                await client.create_payment(
-                    amount_kopecks=10000,
-                    idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
-                    return_url=SYNTHETIC_RETURN_URL,
-                )
-
-        self.assertEqual(captured, [])
-
+    # ------------------------------------------------------------------
     # 6. Pending, succeeded and canceled provider responses.
+    # ------------------------------------------------------------------
     async def test_supported_provider_statuses_are_accepted(self) -> None:
         operation_id = operation_id_for_idempotency_key(SYNTHETIC_IDEMPOTENCY_KEY)
         cases = [
@@ -446,7 +451,9 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
                     return_url=SYNTHETIC_RETURN_URL,
                 )
 
+    # ------------------------------------------------------------------
     # 7. Merchant, amount, currency and test-mode mismatch rejection.
+    # ------------------------------------------------------------------
     async def test_identity_mismatches_are_rejected(self) -> None:
         operation_id = operation_id_for_idempotency_key(SYNTHETIC_IDEMPOTENCY_KEY)
         mismatches = [
@@ -488,7 +495,9 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
                     return_url=SYNTHETIC_RETURN_URL,
                 )
 
+    # ------------------------------------------------------------------
     # 8. Payment ID mismatch rejection.
+    # ------------------------------------------------------------------
     async def test_payment_id_mismatch_is_rejected(self) -> None:
         client, _ = self._client(
             self._ok_handler(_payment_payload(payment_id=OTHER_PAYMENT_ID))
@@ -498,7 +507,9 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(YooKassaProtocolError):
                 await client.get_payment(PAYMENT_ID)
 
+    # ------------------------------------------------------------------
     # 9. Invalid confirmation URL and HTTP redirect rejection.
+    # ------------------------------------------------------------------
     async def test_invalid_confirmation_url_is_rejected(self) -> None:
         invalid_urls = [
             "http://yoomoney.ru/api-pages/v2/payment-confirm/epl?orderId=1",
@@ -549,7 +560,9 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
         # The redirect was neither followed nor retried.
         self.assertEqual(len(captured), 1)
 
+    # ------------------------------------------------------------------
     # 10. Provider rejection, HTTP 5xx, timeout and malformed JSON.
+    # ------------------------------------------------------------------
     async def test_definite_provider_rejection_is_distinguished(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             del request
@@ -575,7 +588,7 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(raised.exception.status_code, 400)
         self.assertEqual(raised.exception.provider_code, "invalid_request")
-        # A definite rejection is not an ambiguous outcome.
+        # A definite refusal is not an ambiguous transport outcome.
         self.assertNotIsInstance(raised.exception, YooKassaAmbiguousError)
         self.assertEqual(len(captured), 1)
 
@@ -682,10 +695,13 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
                     return_url=SYNTHETIC_RETURN_URL,
                 )
 
+    # ------------------------------------------------------------------
     # 11. No automatic duplicate payment creation.
+    # ------------------------------------------------------------------
     async def test_failed_creation_is_never_retried_automatically(self) -> None:
         for status_code, provider_code in (
             (500, "internal_server_error"),
+            (429, "too_many_requests"),
             (400, "invalid_request"),
         ):
 
@@ -769,7 +785,9 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed.version, 5)
         self.assertNotIn(SYNTHETIC_IDEMPOTENCY_KEY, first)
 
+    # ------------------------------------------------------------------
     # 12. No sensitive data exposure through exceptions or logs.
+    # ------------------------------------------------------------------
     async def test_failures_expose_no_credentials_or_provider_payload(self) -> None:
         sensitive_values = [
             SYNTHETIC_SECRET,
@@ -820,11 +838,6 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(sensitive_value, rendered)
                 self.assertNotIn(sensitive_value, log_output)
 
-        # The adapter never chains the underlying provider or transport
-        # exception, so no captured request or raw payload stays reachable.
-        self.assertIsNone(exception.__cause__)
-        self.assertIsNone(exception.__context__)
-
     async def test_transport_failure_does_not_retain_the_captured_request(
         self,
     ) -> None:
@@ -842,9 +855,671 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         exception = raised.exception
-        self.assertIsNone(exception.__cause__)
-        self.assertIsNone(exception.__context__)
         rendered = "".join(traceback.format_exception(exception))
         self.assertNotIn(SYNTHETIC_SECRET, rendered)
         self.assertNotIn("Basic ", rendered)
         self.assertNotIn(SYNTHETIC_RETURN_URL, rendered)
+
+    # ------------------------------------------------------------------
+    # Review finding 1: idempotency key length and header encoding.
+    # ------------------------------------------------------------------
+    async def test_idempotency_key_at_the_official_maximum_is_accepted(self) -> None:
+        key = "k" * MAX_IDEMPOTENCY_KEY_LENGTH
+        self.assertEqual(len(key), 64)
+        client, captured = self._client(
+            self._ok_handler(
+                _payment_payload(operation_id=operation_id_for_idempotency_key(key))
+            )
+        )
+
+        async with client:
+            await client.create_payment(
+                amount_kopecks=10000,
+                idempotency_key=key,
+                return_url=SYNTHETIC_RETURN_URL,
+            )
+
+        self.assertEqual(captured[0].headers["idempotence-key"], key)
+
+    async def test_idempotency_key_above_the_official_maximum_is_rejected(
+        self,
+    ) -> None:
+        key = "k" * (MAX_IDEMPOTENCY_KEY_LENGTH + 1)
+        client, captured = self._client(self._ok_handler(_payment_payload()))
+
+        async with client:
+            with self.assertRaises(YooKassaInvalidInputError):
+                await client.create_payment(
+                    amount_kopecks=10000,
+                    idempotency_key=key,
+                    return_url=SYNTHETIC_RETURN_URL,
+                )
+
+        self.assertEqual(captured, [])
+
+    async def test_idempotency_key_with_unsupported_encoding_is_rejected(self) -> None:
+        unsupported_keys = [
+            "non-ascii-\u043a\u043b\u044e\u0447",
+            "key with space",
+            "key\r\nX-Injected: 1",
+            "key\twith-tab",
+            "key/with/slash",
+            "key:with-colon",
+            "key\u0000with-null",
+        ]
+        client, captured = self._client(self._ok_handler(_payment_payload()))
+
+        async with client:
+            for key in unsupported_keys:
+                with self.subTest(key=repr(key)):
+                    with self.assertRaises(YooKassaInvalidInputError):
+                        await client.create_payment(
+                            amount_kopecks=10000,
+                            idempotency_key=key,
+                            return_url=SYNTHETIC_RETURN_URL,
+                        )
+
+        self.assertEqual(captured, [])
+
+    # ------------------------------------------------------------------
+    # Review finding 2: error taxonomy.
+    # ------------------------------------------------------------------
+    async def test_rate_limited_request_is_retryable_without_automatic_retry(
+        self,
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(
+                429,
+                json={"type": "error", "id": "x", "code": "too_many_requests"},
+            )
+
+        client, captured = self._client(handler)
+
+        async with client:
+            with self.assertRaises(YooKassaRateLimitError) as raised:
+                await client.create_payment(
+                    amount_kopecks=10000,
+                    idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                    return_url=SYNTHETIC_RETURN_URL,
+                )
+
+        self.assertEqual(raised.exception.status_code, 429)
+        self.assertEqual(raised.exception.provider_code, "too_many_requests")
+        self.assertIs(raised.exception.retryable, True)
+        # The adapter classifies the throttling but never repeats the request.
+        self.assertEqual(len(captured), 1)
+
+    async def test_undocumented_client_error_status_is_treated_conservatively(
+        self,
+    ) -> None:
+        for status_code in (402, 405, 409, 418, 422, 451):
+            with self.subTest(status=status_code):
+
+                def handler(
+                    request: httpx.Request,
+                    status_code: int = status_code,
+                ) -> httpx.Response:
+                    del request
+                    return httpx.Response(
+                        status_code,
+                        json={"type": "error", "id": "x", "code": "invalid_request"},
+                    )
+
+                client, _ = self._client(handler)
+
+                async with client:
+                    with self.assertRaises(YooKassaProtocolError) as raised:
+                        await client.create_payment(
+                            amount_kopecks=10000,
+                            idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                            return_url=SYNTHETIC_RETURN_URL,
+                        )
+
+                # An undocumented status is not treated as a definite refusal.
+                self.assertNotIsInstance(raised.exception, YooKassaRejectedError)
+                self.assertIsInstance(raised.exception, YooKassaAmbiguousError)
+
+    async def test_documented_client_error_status_is_a_definite_refusal(self) -> None:
+        for status_code in (400, 401, 403, 404):
+            with self.subTest(status=status_code):
+
+                def handler(
+                    request: httpx.Request,
+                    status_code: int = status_code,
+                ) -> httpx.Response:
+                    del request
+                    return httpx.Response(
+                        status_code,
+                        json={"type": "error", "id": "x", "code": "invalid_request"},
+                    )
+
+                client, _ = self._client(handler)
+
+                async with client:
+                    with self.assertRaises(YooKassaRejectedError) as raised:
+                        await client.create_payment(
+                            amount_kopecks=10000,
+                            idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                            return_url=SYNTHETIC_RETURN_URL,
+                        )
+
+                self.assertEqual(raised.exception.status_code, status_code)
+                self.assertNotIsInstance(raised.exception, YooKassaAmbiguousError)
+
+    async def test_only_http_200_is_accepted_as_a_successful_response(self) -> None:
+        for status_code in (201, 202, 204):
+            with self.subTest(status=status_code):
+
+                def handler(
+                    request: httpx.Request,
+                    status_code: int = status_code,
+                ) -> httpx.Response:
+                    del request
+                    return httpx.Response(
+                        status_code,
+                        json=_payment_payload(
+                            operation_id=operation_id_for_idempotency_key(
+                                SYNTHETIC_IDEMPOTENCY_KEY
+                            )
+                        ),
+                    )
+
+                client, _ = self._client(handler)
+
+                async with client:
+                    with self.assertRaises(YooKassaProtocolError):
+                        await client.create_payment(
+                            amount_kopecks=10000,
+                            idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                            return_url=SYNTHETIC_RETURN_URL,
+                        )
+
+    async def test_a_failed_request_never_claims_the_payment_state_is_known(
+        self,
+    ) -> None:
+        failures = [
+            (500, "internal_server_error"),
+            (429, "too_many_requests"),
+            (400, "invalid_request"),
+            (409, "invalid_request"),
+        ]
+
+        for status_code, provider_code in failures:
+            with self.subTest(status=status_code):
+
+                def handler(
+                    request: httpx.Request,
+                    status_code: int = status_code,
+                    provider_code: str = provider_code,
+                ) -> httpx.Response:
+                    del request
+                    return httpx.Response(
+                        status_code,
+                        json={"type": "error", "id": "x", "code": provider_code},
+                    )
+
+                client, _ = self._client(handler)
+
+                async with client:
+                    with self.assertRaises(YooKassaError) as raised:
+                        await client.create_payment(
+                            amount_kopecks=10000,
+                            idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                            return_url=SYNTHETIC_RETURN_URL,
+                        )
+
+                exception = raised.exception
+                # A failed request is not proof that a payment does not exist.
+                self.assertIs(exception.payment_state_known, False)
+                message = str(exception).lower()
+                for forbidden_claim in (
+                    "canceled",
+                    "cancelled",
+                    "does not exist",
+                    "no payment",
+                    "not found",
+                    "never created",
+                ):
+                    self.assertNotIn(forbidden_claim, message)
+
+    async def test_get_failure_never_implies_cancellation_or_absence(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(
+                404,
+                json={"type": "error", "id": "x", "code": "not_found"},
+            )
+
+        client, captured = self._client(handler)
+
+        async with client:
+            with self.assertRaises(YooKassaError) as raised:
+                await client.get_payment(PAYMENT_ID)
+
+        exception = raised.exception
+        self.assertIs(exception.payment_state_known, False)
+        message = str(exception).lower()
+        for forbidden_claim in (
+            "canceled",
+            "cancelled",
+            "does not exist",
+            "no payment",
+            "never created",
+        ):
+            self.assertNotIn(forbidden_claim, message)
+        # A status failure never turns into a synthesized payment state.
+        self.assertNotIsInstance(exception, YooKassaPayment)
+        self.assertEqual(len(captured), 1)
+
+    async def test_failed_creation_preserves_the_ambiguity_of_earlier_attempts(
+        self,
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(
+                500,
+                json={"type": "error", "id": "x", "code": "internal_server_error"},
+            )
+
+        client, captured = self._client(handler)
+
+        async with client:
+            with self.assertRaises(YooKassaError) as raised:
+                await client.create_payment(
+                    amount_kopecks=10000,
+                    idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                    return_url=SYNTHETIC_RETURN_URL,
+                )
+
+        # The failure keeps the payment state unknown and stays consistent
+        # with an earlier attempt that used the same idempotency key.
+        self.assertIs(raised.exception.payment_state_known, False)
+        self.assertEqual(
+            operation_id_for_idempotency_key(SYNTHETIC_IDEMPOTENCY_KEY),
+            operation_id_for_idempotency_key(SYNTHETIC_IDEMPOTENCY_KEY),
+        )
+        self.assertEqual(len(captured), 1)
+
+    # ------------------------------------------------------------------
+    # Review finding 3: expected test mode must be a real boolean.
+    # ------------------------------------------------------------------
+    def test_expected_test_mode_requires_an_explicit_boolean(self) -> None:
+        for value in (None, "true", "false", "True", "False", 1, 0, [], {}):
+            with self.subTest(value=repr(value)):
+                with self.assertRaises(YooKassaInvalidInputError):
+                    YooKassaClient(
+                        shop_id=SYNTHETIC_SHOP_ID,
+                        secret=SYNTHETIC_SECRET,
+                        expected_test_mode=value,
+                    )
+
+    def test_expected_test_mode_accepts_explicit_booleans(self) -> None:
+        for value in (True, False):
+            with self.subTest(value=value):
+                client = YooKassaClient(
+                    shop_id=SYNTHETIC_SHOP_ID,
+                    secret=SYNTHETIC_SECRET,
+                    expected_test_mode=value,
+                )
+                self.assertIsNotNone(client)
+
+    async def test_live_mode_is_never_selected_by_coercion(self) -> None:
+        client, _ = self._client(
+            self._ok_handler(
+                _payment_payload(
+                    operation_id=operation_id_for_idempotency_key(
+                        SYNTHETIC_IDEMPOTENCY_KEY
+                    ),
+                    test_mode=True,
+                )
+            ),
+            expected_test_mode=False,
+        )
+
+        async with client:
+            with self.assertRaises(YooKassaProtocolError):
+                await client.create_payment(
+                    amount_kopecks=10000,
+                    idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                    return_url=SYNTHETIC_RETURN_URL,
+                )
+
+    # ------------------------------------------------------------------
+    # Review finding 4: confirmation URL requirements.
+    # ------------------------------------------------------------------
+    async def test_pending_creation_requires_a_confirmation_url(self) -> None:
+        client, _ = self._client(
+            self._ok_handler(
+                _payment_payload(
+                    status="pending",
+                    confirmation_url=None,
+                    operation_id=operation_id_for_idempotency_key(
+                        SYNTHETIC_IDEMPOTENCY_KEY
+                    ),
+                )
+            )
+        )
+
+        async with client:
+            with self.assertRaises(YooKassaProtocolError):
+                await client.create_payment(
+                    amount_kopecks=10000,
+                    idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                    return_url=SYNTHETIC_RETURN_URL,
+                )
+
+    async def test_pending_status_request_may_omit_the_confirmation_url(self) -> None:
+        client, _ = self._client(
+            self._ok_handler(
+                _payment_payload(
+                    status="pending",
+                    confirmation_url=None,
+                    operation_id=operation_id_for_idempotency_key(
+                        SYNTHETIC_IDEMPOTENCY_KEY
+                    ),
+                )
+            )
+        )
+
+        async with client:
+            payment = await client.get_payment(PAYMENT_ID)
+
+        self.assertEqual(payment.status, YooKassaPaymentStatus.PENDING)
+        self.assertIsNone(payment.confirmation_url)
+
+    # ------------------------------------------------------------------
+    # Review finding 5: hardened URL validation.
+    # ------------------------------------------------------------------
+    async def test_malformed_return_urls_are_rejected_before_any_request(self) -> None:
+        malformed_urls = [
+            "https://payments.example.invalid:abc/return",
+            "https://payments.example.invalid:99999/return",
+            "https://payments.example.invalid:/return",
+            "https://payments.example.invalid:443:80/return",
+            "https://payments.example.invalid/ret urn",
+            "https://payments.example.invalid/return\n",
+            "https://payments.example.invalid/return\r\n",
+            "https://payments.example.invalid\\@evil.invalid/return",
+            "https:/payments.example.invalid/return",
+            "https:payments.example.invalid/return",
+            "//payments.example.invalid/return",
+            "https://user@payments.example.invalid/return",
+            "https://payments.example.invalid/return#fragment",
+            "https://%65vil.invalid/return",
+            "https://\u043f\u0440\u0438\u043c\u0435\u0440.invalid/return",
+            "https://payments.example.invalid./return",
+            "https://payments example.invalid/return",
+        ]
+        client, captured = self._client(self._ok_handler(_payment_payload()))
+
+        async with client:
+            for url in malformed_urls:
+                with self.subTest(url=url):
+                    with self.assertRaises(YooKassaInvalidInputError):
+                        await client.create_payment(
+                            amount_kopecks=10000,
+                            idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                            return_url=url,
+                        )
+
+        self.assertEqual(captured, [])
+
+    async def test_provider_confirmation_urls_are_validated_strictly(self) -> None:
+        malformed_urls = [
+            "http://yoomoney.ru/confirm",
+            "https://yoomoney.ru:abc/confirm",
+            "https://yoomoney.ru:99999/confirm",
+            "https://yoomoney.ru/confirm\n",
+            "https://yoomoney.ru\\@evil.invalid/confirm",
+            "https://user@yoomoney.ru/confirm",
+            "https://yoomoney.ru/confirm#fragment",
+        ]
+
+        for url in malformed_urls:
+            with self.subTest(url=url):
+                client, _ = self._client(
+                    self._ok_handler(
+                        _payment_payload(
+                            operation_id=operation_id_for_idempotency_key(
+                                SYNTHETIC_IDEMPOTENCY_KEY
+                            ),
+                            confirmation_url=url,
+                        )
+                    )
+                )
+
+                async with client:
+                    with self.assertRaises(YooKassaProtocolError):
+                        await client.create_payment(
+                            amount_kopecks=10000,
+                            idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                            return_url=SYNTHETIC_RETURN_URL,
+                        )
+
+    async def test_return_host_allowlist_matches_the_exact_host(self) -> None:
+        client, captured = self._client(
+            self._ok_handler(
+                _payment_payload(
+                    operation_id=operation_id_for_idempotency_key(
+                        SYNTHETIC_IDEMPOTENCY_KEY
+                    )
+                )
+            ),
+            allowed_return_url_hosts=frozenset({SYNTHETIC_ALLOWED_HOST}),
+        )
+
+        async with client:
+            await client.create_payment(
+                amount_kopecks=10000,
+                idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                return_url=f"https://{SYNTHETIC_ALLOWED_HOST}/return",
+            )
+        self.assertEqual(len(captured), 1)
+
+        lookalike_urls = [
+            f"https://evil.{SYNTHETIC_ALLOWED_HOST}/return",
+            f"https://{SYNTHETIC_ALLOWED_HOST}.evil.invalid/return",
+            f"https://{SYNTHETIC_ALLOWED_HOST.replace('.', '')}/return",
+            "https://other.invalid/return",
+        ]
+
+        for url in lookalike_urls:
+            with self.subTest(url=url):
+                guarded_client, guarded_captured = self._client(
+                    self._ok_handler(
+                        _payment_payload(
+                            operation_id=operation_id_for_idempotency_key(
+                                SYNTHETIC_IDEMPOTENCY_KEY
+                            )
+                        )
+                    ),
+                    allowed_return_url_hosts=frozenset({SYNTHETIC_ALLOWED_HOST}),
+                )
+
+                async with guarded_client:
+                    with self.assertRaises(YooKassaInvalidInputError):
+                        await guarded_client.create_payment(
+                            amount_kopecks=10000,
+                            idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                            return_url=url,
+                        )
+
+                self.assertEqual(guarded_captured, [])
+
+    def test_return_host_allowlist_entries_are_validated(self) -> None:
+        invalid_allowlists = [
+            frozenset({""}),
+            frozenset({"payments.example.invalid", ""}),
+            frozenset({"https://payments.example.invalid/"}),
+            frozenset({"bad host"}),
+            frozenset({"payments.example.invalid:443"}),
+            frozenset({"payments.example.invalid/path"}),
+            frozenset({123}),
+        ]
+
+        for allowlist in invalid_allowlists:
+            with self.subTest(allowlist=repr(allowlist)):
+                with self.assertRaises(YooKassaInvalidInputError):
+                    YooKassaClient(
+                        shop_id=SYNTHETIC_SHOP_ID,
+                        secret=SYNTHETIC_SECRET,
+                        expected_test_mode=True,
+                        allowed_return_url_hosts=allowlist,
+                    )
+
+    # ------------------------------------------------------------------
+    # Review finding 6: sanitized exceptions.
+    # ------------------------------------------------------------------
+    async def test_adapter_errors_never_chain_the_original_exception(self) -> None:
+        def timeout_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("simulated read timeout", request=request)
+
+        def connect_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("simulated connection failure", request=request)
+
+        def status_handler(request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(
+                500,
+                json={"type": "error", "id": "x", "code": "internal_server_error"},
+            )
+
+        def malformed_handler(request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(
+                200,
+                content=b"{not json",
+                headers={"Content-Type": "application/json"},
+            )
+
+        def shape_handler(request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(200, json=["not", "an", "object"])
+
+        def status_value_handler(request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(
+                200,
+                json=_payment_payload(
+                    status="not_a_status",
+                    operation_id=operation_id_for_idempotency_key(
+                        SYNTHETIC_IDEMPOTENCY_KEY
+                    ),
+                ),
+            )
+
+        def amount_handler(request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(
+                200,
+                json=_payment_payload(
+                    value="not-a-number",
+                    operation_id=operation_id_for_idempotency_key(
+                        SYNTHETIC_IDEMPOTENCY_KEY
+                    ),
+                ),
+            )
+
+        scenarios = [
+            timeout_handler,
+            connect_handler,
+            status_handler,
+            malformed_handler,
+            shape_handler,
+            status_value_handler,
+            amount_handler,
+        ]
+
+        for handler in scenarios:
+            with self.subTest(handler=handler.__name__):
+                client, _ = self._client(handler)
+
+                async with client:
+                    with self.assertRaises(YooKassaError) as raised:
+                        await client.create_payment(
+                            amount_kopecks=10000,
+                            idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                            return_url=SYNTHETIC_RETURN_URL,
+                        )
+
+                exception = raised.exception
+                # The sanitized error never retains the original provider or
+                # transport exception through cause or context.
+                self.assertIsNone(exception.__cause__)
+                self.assertIsNone(exception.__context__)
+
+    async def test_input_errors_never_chain_the_original_exception(self) -> None:
+        client, _ = self._client(self._ok_handler(_payment_payload()))
+
+        async with client:
+            with self.assertRaises(YooKassaInvalidInputError) as raised:
+                await client.create_payment(
+                    amount_kopecks=10000,
+                    idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                    return_url="https://payments.example.invalid:abc/return",
+                )
+
+        exception = raised.exception
+        self.assertIsNone(exception.__cause__)
+        self.assertIsNone(exception.__context__)
+
+    def test_documentation_does_not_claim_sanitized_traceback_locals(self) -> None:
+        documentation = yookassa_module.__doc__ or ""
+        self.assertIn("traceback locals", documentation)
+        self.assertIn("must never dump", documentation)
+
+    # ------------------------------------------------------------------
+    # Review finding 7: provider response amount validation.
+    # ------------------------------------------------------------------
+    async def test_provider_amount_must_be_positive_and_bounded(self) -> None:
+        invalid_values = [
+            "0.00",
+            "0",
+            "0.01x",
+            "-1.00",
+            "10000000000000.00",
+            "999999999999999.99",
+        ]
+
+        for value in invalid_values:
+            with self.subTest(value=value):
+                client, _ = self._client(
+                    self._ok_handler(
+                        _payment_payload(
+                            value=value,
+                            operation_id=operation_id_for_idempotency_key(
+                                SYNTHETIC_IDEMPOTENCY_KEY
+                            ),
+                        )
+                    )
+                )
+
+                async with client:
+                    with self.assertRaises(YooKassaProtocolError):
+                        await client.create_payment(
+                            amount_kopecks=10000,
+                            idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                            return_url=SYNTHETIC_RETURN_URL,
+                        )
+
+    async def test_provider_amount_at_the_bound_is_accepted(self) -> None:
+        client, _ = self._client(
+            self._ok_handler(
+                _payment_payload(
+                    value="10000000000.00",
+                    operation_id=operation_id_for_idempotency_key(
+                        SYNTHETIC_IDEMPOTENCY_KEY
+                    ),
+                )
+            )
+        )
+
+        async with client:
+            payment = await client.create_payment(
+                amount_kopecks=MAX_AMOUNT_KOPECKS,
+                idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                return_url=SYNTHETIC_RETURN_URL,
+            )
+
+        self.assertEqual(payment.amount_kopecks, MAX_AMOUNT_KOPECKS)

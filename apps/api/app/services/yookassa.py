@@ -12,6 +12,24 @@ Supported scope
   with a ``redirect`` confirmation).
 * ``GET /v3/payments/{payment_id}`` reads the current state of a payment.
 
+Outcome taxonomy
+----------------
+A failed request is never proof that a payment does not exist. An earlier
+attempt carrying the same idempotency key may already have created one, so
+the payment state stays unknown until a status request confirms it.
+
+* ``YooKassaRejectedError`` - the provider refused this attempt with a
+  documented 4xx status. It says nothing about whether a payment exists and
+  it never implies that an existing payment was canceled.
+* ``YooKassaRateLimitError`` - HTTP 429. The request was not processed, so
+  the caller may repeat it later with the same idempotency key. The adapter
+  never repeats a request by itself.
+* ``YooKassaTransportError`` - the request did not complete. Repeating it
+  with the same idempotency key is safe because the provider deduplicates it.
+* ``YooKassaAmbiguousError`` and ``YooKassaProtocolError`` - a server
+  error, an undocumented 4xx status, a redirecting response or a response that
+  cannot be trusted. The payment state stays unknown.
+
 Security contract
 -----------------
 * The shop id and the API secret are injected explicitly by the caller. They
@@ -20,12 +38,21 @@ Security contract
   origin ``https://api.yookassa.ru`` over verified TLS.
 * HTTP redirects are never followed, so a redirecting response is surfaced as
   an error instead of silently re-issuing the request somewhere else.
-* The caller-owned idempotency key is forwarded unchanged. The adapter never
-  retries a payment creation on its own; deduplication is the caller's job
-  through the idempotency key.
+* The caller-owned idempotency key is forwarded unchanged. It must match the
+  provider schema: at most 64 characters drawn from ``0-9``, ``a-z``,
+  ``A-Z``, ``+``, ``-``, ``_`` and ``.``. Keys that cannot be
+  transmitted unchanged in an HTTP header are refused before a request is sent.
 * Only an opaque internal operation id is sent as payment metadata.
-* Exceptions and log records never contain credentials, authorization
-  headers, raw provider payloads or the caller-owned return URL.
+* The runtime integration must supply an explicit trusted allowlist of return
+  hosts through ``allowed_return_url_hosts``. Without that allowlist the
+  adapter accepts any syntactically valid HTTPS return URL, which is not
+  sufficient for a production deployment.
+* Adapter exceptions carry no credential, authorization header, raw provider
+  payload or return URL in their message or attributes, and no original
+  provider or transport exception is chained through ``__cause__`` or
+  ``__context__``. The adapter's own call frames remain on the traceback
+  and their locals still hold the request payload, so callers must never dump
+  traceback locals.
 """
 
 from __future__ import annotations
@@ -46,13 +73,16 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "MAX_AMOUNT_KOPECKS",
+    "MAX_IDEMPOTENCY_KEY_LENGTH",
     "YOOKASSA_API_ORIGIN",
     "YooKassaAmbiguousError",
     "YooKassaClient",
+    "YooKassaError",
     "YooKassaInvalidInputError",
     "YooKassaPayment",
     "YooKassaPaymentStatus",
     "YooKassaProtocolError",
+    "YooKassaRateLimitError",
     "YooKassaRejectedError",
     "YooKassaTransportError",
     "amount_kopecks_to_value",
@@ -65,12 +95,21 @@ YOOKASSA_CURRENCY: Final = "RUB"
 YOOKASSA_CONFIRMATION_TYPE: Final = "redirect"
 YOOKASSA_IDEMPOTENCE_HEADER: Final = "Idempotence-Key"
 
+#: The only status code documented as a successful response by the provider.
+YOOKASSA_SUCCESS_STATUS_CODE: Final = 200
+#: The status code documented for a throttled request.
+YOOKASSA_RATE_LIMIT_STATUS_CODE: Final = 429
+#: The 4xx status codes documented by the provider for a refused request.
+YOOKASSA_DOCUMENTED_ERROR_STATUS_CODES: Final = frozenset({400, 401, 403, 404})
+
 #: Upper sanity bound for a single payment, in integer kopecks.
 MAX_AMOUNT_KOPECKS: Final = 10**12
-#: Maximum length accepted for a caller-owned idempotency key.
-MAX_IDEMPOTENCY_KEY_LENGTH: Final = 200
+#: Official maximum length of the ``Idempotence-Key`` header value.
+MAX_IDEMPOTENCY_KEY_LENGTH: Final = 64
 #: Maximum length accepted for the server-owned return URL.
 MAX_RETURN_URL_LENGTH: Final = 2048
+#: Maximum length accepted for a provider supplied URL.
+MAX_PROVIDER_URL_LENGTH: Final = 2048
 #: Default finite request timeout, in seconds.
 DEFAULT_TIMEOUT_SECONDS: Final = 10.0
 #: Upper bound accepted for the finite request timeout, in seconds.
@@ -78,9 +117,15 @@ MAX_TIMEOUT_SECONDS: Final = 60.0
 
 _PAYMENT_ID_PATTERN: Final = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 _SHOP_ID_PATTERN: Final = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# The provider documents the idempotency key as "maxLength: 64" with the
+# pattern "[0-9a-zA-Z+-_.]{1,64}". The documented character set is enforced
+# here, which also guarantees the value is transmitted unchanged in an HTTP
+# header: no non-ASCII bytes, no whitespace and no control characters.
+_IDEMPOTENCY_KEY_PATTERN: Final = re.compile(r"^[0-9a-zA-Z+._-]{1,64}$")
 # At most 15 integer digits keep the exact decimal conversion well inside the
 # default decimal context precision, so no rounding can occur.
 _AMOUNT_VALUE_PATTERN: Final = re.compile(r"^\d{1,15}(?:\.\d{1,2})?$")
+_HOST_LABEL_PATTERN: Final = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _OPERATION_ID_NAMESPACE: Final = uuid.UUID("0f3c6a94-1d2e-4b57-9a08-6c5e1b7d4f22")
 _PROVIDER_ERROR_CODES: Final = frozenset(
     {
@@ -95,7 +140,20 @@ _PROVIDER_ERROR_CODES: Final = frozenset(
 
 
 class YooKassaError(Exception):
-    """Base class for adapter failures that never carry provider secrets."""
+    """Base class for adapter failures.
+
+    No adapter failure asserts that a payment does not exist. A failed HTTP
+    request is not proof of absence: an earlier attempt carrying the same
+    idempotency key may already have created a payment. The payment state
+    therefore stays unknown until a status request confirms it.
+    """
+
+    #: Whether the adapter knows whether a payment exists. Always false: a
+    #: failure never proves that a payment was never created.
+    payment_state_known: bool = False
+    #: Whether the caller may repeat the identical request later with the same
+    #: idempotency key. The adapter itself never repeats a request.
+    retryable: bool = False
 
 
 class YooKassaInvalidInputError(YooKassaError, ValueError):
@@ -103,7 +161,13 @@ class YooKassaInvalidInputError(YooKassaError, ValueError):
 
 
 class YooKassaRejectedError(YooKassaError):
-    """Definite provider rejection: the request was refused, no payment exists."""
+    """The provider refused this request with a documented 4xx status.
+
+    The refusal applies to this attempt only. It is not evidence that no
+    payment exists and it never implies that an existing payment was
+    canceled. The caller owns the decision to reconcile the state with a
+    status request.
+    """
 
     def __init__(
         self,
@@ -117,12 +181,28 @@ class YooKassaRejectedError(YooKassaError):
         self.provider_code = provider_code
 
 
+class YooKassaRateLimitError(YooKassaRejectedError):
+    """HTTP 429: the provider throttled this request.
+
+    The request was not processed, so the caller may repeat it later with the
+    same idempotency key. The adapter never repeats a request by itself.
+    """
+
+    retryable = True
+
+
 class YooKassaAmbiguousError(YooKassaError):
     """The payment outcome is unknown: it may or may not have been created."""
 
 
 class YooKassaTransportError(YooKassaAmbiguousError):
-    """The request did not complete, so the payment outcome is unknown."""
+    """The request did not complete, so the payment outcome is unknown.
+
+    Repeating the identical request with the same idempotency key is safe:
+    the provider deduplicates it and no duplicate payment can be created.
+    """
+
+    retryable = True
 
 
 class YooKassaProtocolError(YooKassaAmbiguousError):
@@ -184,6 +264,72 @@ def operation_id_for_idempotency_key(idempotency_key: str) -> str:
     return str(uuid.uuid5(_OPERATION_ID_NAMESPACE, idempotency_key))
 
 
+def _is_plain_dns_host(host: str) -> bool:
+    """Return whether a host is an unambiguous plain DNS name."""
+    if not host or len(host) > 253:
+        return False
+    labels = host.split(".")
+    return all(_HOST_LABEL_PATTERN.fullmatch(label) for label in labels)
+
+
+def _strict_https_url(value: object, *, max_length: int) -> tuple[str, str] | None:
+    """Validate an absolute HTTPS URL and return it with its host.
+
+    The check is deliberately strict because both the server-owned return URL
+    and the provider confirmation URL are used to redirect a person. Anything
+    a parser could read in more than one way is refused: embedded whitespace,
+    control characters, backslashes, malformed ports, empty ports, user info,
+    fragments, non-HTTPS schemes and hosts that are not plain DNS names.
+
+    The function never raises: an unusable value is reported as ``None`` so
+    that no parsing exception is chained into the caller's error.
+    """
+    if not isinstance(value, str):
+        return None
+    if not value or len(value) > max_length:
+        return None
+    if value != value.strip():
+        return None
+    if any(
+        character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F
+        for character in value
+    ):
+        return None
+    if "\\" in value:
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https":
+        return None
+    if not parsed.netloc:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.fragment:
+        return None
+    if parsed.netloc.endswith(":"):
+        return None
+    try:
+        # Raises ValueError for a malformed or out-of-range port.
+        parsed.port
+    except ValueError:
+        return None
+    host = parsed.hostname
+    if not host or not _is_plain_dns_host(host):
+        return None
+    return value, host
+
+
+def _decimal_or_none(value: str) -> Decimal | None:
+    """Parse a decimal string without raising a chained parsing exception."""
+    try:
+        return Decimal(value)
+    except InvalidOperation:
+        return None
+
+
 class YooKassaClient:
     """Asynchronous client for the subset of YooKassa API v3 used by this app.
 
@@ -198,14 +344,14 @@ class YooKassaClient:
         *,
         shop_id: str,
         secret: str,
-        expected_test_mode: bool = True,
+        expected_test_mode: bool,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         allowed_return_url_hosts: frozenset[str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._shop_id = self._validate_shop_id(shop_id)
         self._secret = self._validate_secret(secret)
-        self._expected_test_mode = bool(expected_test_mode)
+        self._expected_test_mode = self._validate_expected_test_mode(expected_test_mode)
         self._allowed_return_url_hosts = self._normalize_allowed_hosts(
             allowed_return_url_hosts
         )
@@ -275,8 +421,9 @@ class YooKassaClient:
         return self._parse_payment(
             body,
             expected_payment_id=None,
-            expected_amount_kopecks=amount_kopecks,
+            expected_amount_kopecks=validated_amount,
             expected_operation_id=operation_id,
+            require_confirmation_url=True,
         )
 
     async def get_payment(
@@ -286,7 +433,12 @@ class YooKassaClient:
         expected_amount_kopecks: int | None = None,
         expected_operation_id: str | None = None,
     ) -> YooKassaPayment:
-        """Read the current state of a payment by its provider id."""
+        """Read the current state of a payment by its provider id.
+
+        A failure never implies that the payment was canceled or that it was
+        never created: the caller receives an error and the payment state
+        stays unknown.
+        """
         validated_payment_id = self._validate_payment_id(payment_id)
         validated_amount = (
             None
@@ -308,6 +460,9 @@ class YooKassaClient:
             expected_payment_id=validated_payment_id,
             expected_amount_kopecks=validated_amount,
             expected_operation_id=expected_operation_id,
+            # A status request may legitimately return a pending payment
+            # without a hosted confirmation URL.
+            require_confirmation_url=False,
         )
 
     async def _request_json(
@@ -318,11 +473,36 @@ class YooKassaClient:
         headers: dict[str, str],
         json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        # Transport failures are re-raised outside the ``except`` block on
-        # purpose: keeping the original httpx exception out of the chain
-        # prevents a captured request (with its Authorization header) or a raw
-        # provider payload from becoming reachable through ``__cause__`` or
-        # ``__context__``.
+        body, error = await self._perform_request(
+            method=method,
+            url=url,
+            headers=headers,
+            json_body=json_body,
+        )
+        # The error is raised in this frame on purpose. The frame that held
+        # the raw provider response and the captured request has already
+        # returned, so neither the provider payload nor the Authorization
+        # header can be reached through the traceback.
+        if error is not None:
+            raise error
+        if body is None:  # pragma: no cover - defensive
+            raise YooKassaProtocolError("YooKassa response had an invalid shape")
+        return body
+
+    async def _perform_request(
+        self,
+        *,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, YooKassaError | None]:
+        """Perform one request and classify its outcome.
+
+        Exactly one request is issued. The adapter never repeats a request,
+        so a throttled or failed creation is always the caller's decision to
+        resolve by repeating the call with the same idempotency key.
+        """
         transport_failure: str | None = None
         response: httpx.Response | None = None
         try:
@@ -339,48 +519,74 @@ class YooKassaClient:
 
         if transport_failure is not None:
             logger.warning(
-                "YooKassa request outcome is ambiguous (reason=%s)",
+                "YooKassa request did not complete (reason=%s)",
                 transport_failure,
             )
-            raise YooKassaTransportError(
-                "YooKassa request did not complete; the payment outcome is unknown"
+            return None, YooKassaTransportError(
+                "YooKassa request did not complete; the payment state is unknown"
             )
 
         assert response is not None
         status_code = response.status_code
+
+        if status_code == YOOKASSA_RATE_LIMIT_STATUS_CODE:
+            provider_code = self._extract_provider_error_code(response)
+            logger.warning(
+                "YooKassa throttled the request (status=%s, code=%s)",
+                status_code,
+                provider_code,
+            )
+            return None, YooKassaRateLimitError(
+                "YooKassa throttled the request; it can be repeated later",
+                status_code=status_code,
+                provider_code=provider_code,
+            )
 
         if status_code >= 500:
             logger.warning(
                 "YooKassa request outcome is ambiguous (reason=provider_error, status=%s)",
                 status_code,
             )
-            raise YooKassaAmbiguousError(
-                "YooKassa returned a server error; the payment outcome is unknown"
+            return None, YooKassaAmbiguousError(
+                "YooKassa returned a server error; the payment state is unknown"
             )
 
-        if 300 <= status_code < 400:
-            logger.warning(
-                "YooKassa request outcome is ambiguous (reason=unexpected_redirect, status=%s)",
-                status_code,
-            )
-            raise YooKassaProtocolError(
-                "YooKassa returned an unexpected redirect response"
-            )
-
-        if status_code >= 400:
+        if status_code in YOOKASSA_DOCUMENTED_ERROR_STATUS_CODES:
             provider_code = self._extract_provider_error_code(response)
             logger.warning(
-                "YooKassa rejected the request (status=%s, code=%s)",
+                "YooKassa refused the request (status=%s, code=%s)",
                 status_code,
                 provider_code,
             )
-            raise YooKassaRejectedError(
-                "YooKassa rejected the request",
+            return None, YooKassaRejectedError(
+                "YooKassa refused the request; the payment state is unknown",
                 status_code=status_code,
                 provider_code=provider_code,
             )
 
-        # The raw body is never attached to the raised exception: a JSON
+        if 400 <= status_code < 500:
+            # An undocumented 4xx status is treated conservatively: the
+            # adapter cannot claim that the provider processed nothing.
+            logger.warning(
+                "YooKassa request outcome is ambiguous (reason=undocumented_status, status=%s)",
+                status_code,
+            )
+            return None, YooKassaProtocolError(
+                "YooKassa returned an undocumented error status; "
+                "the payment state is unknown"
+            )
+
+        if status_code != YOOKASSA_SUCCESS_STATUS_CODE:
+            logger.warning(
+                "YooKassa request outcome is ambiguous (reason=unexpected_status, status=%s)",
+                status_code,
+            )
+            return None, YooKassaProtocolError(
+                "YooKassa returned an unexpected response status; "
+                "the payment state is unknown"
+            )
+
+        # The raw body is never attached to the returned error: a JSON
         # decoding error would otherwise retain the provider payload.
         malformed_json = False
         body: object = None
@@ -393,12 +599,16 @@ class YooKassaClient:
             logger.warning(
                 "YooKassa request outcome is ambiguous (reason=invalid_json)",
             )
-            raise YooKassaProtocolError("YooKassa response was not valid JSON")
+            return None, YooKassaProtocolError(
+                "YooKassa response was not valid JSON; the payment state is unknown"
+            )
 
         if not isinstance(body, dict):
-            raise YooKassaProtocolError("YooKassa response had an invalid shape")
+            return None, YooKassaProtocolError(
+                "YooKassa response had an invalid shape; the payment state is unknown"
+            )
 
-        return body
+        return body, None
 
     def _parse_payment(
         self,
@@ -407,6 +617,7 @@ class YooKassaClient:
         expected_payment_id: str | None,
         expected_amount_kopecks: int | None,
         expected_operation_id: str | None,
+        require_confirmation_url: bool,
     ) -> YooKassaPayment:
         payment_id = body.get("id")
         if not isinstance(payment_id, str) or not _PAYMENT_ID_PATTERN.fullmatch(
@@ -423,12 +634,17 @@ class YooKassaClient:
             raise YooKassaProtocolError(
                 "YooKassa response contained an invalid payment status"
             )
+        status: YooKassaPaymentStatus | None = None
         try:
             status = YooKassaPaymentStatus(raw_status)
         except ValueError:
+            status = None
+        # The error is raised outside the except block so the original
+        # parsing exception is not chained into the adapter error.
+        if status is None:
             raise YooKassaProtocolError(
                 "YooKassa response contained an unsupported payment status"
-            ) from None
+            )
 
         raw_amount = body.get("amount")
         if not isinstance(raw_amount, dict):
@@ -495,7 +711,11 @@ class YooKassaClient:
             if raw_return_url is not None:
                 self._parse_provider_https_url(raw_return_url)
 
-        if status is YooKassaPaymentStatus.PENDING and confirmation_url is None:
+        if (
+            require_confirmation_url
+            and status is YooKassaPaymentStatus.PENDING
+            and confirmation_url is None
+        ):
             raise YooKassaProtocolError(
                 "YooKassa response omitted the hosted confirmation url"
             )
@@ -516,40 +736,35 @@ class YooKassaClient:
             raise YooKassaProtocolError(
                 "YooKassa response contained an invalid amount value"
             )
-        try:
-            amount = Decimal(value)
-        except InvalidOperation:
+        amount = _decimal_or_none(value)
+        if amount is None:
             raise YooKassaProtocolError(
                 "YooKassa response contained an invalid amount value"
-            ) from None
+            )
         kopecks = amount * 100
         if kopecks != kopecks.to_integral_value():
             raise YooKassaProtocolError(
                 "YooKassa response contained a fractional amount"
             )
-        return int(kopecks)
+        parsed_kopecks = int(kopecks)
+        if parsed_kopecks <= 0:
+            raise YooKassaProtocolError(
+                "YooKassa response contained a non-positive amount"
+            )
+        if parsed_kopecks > MAX_AMOUNT_KOPECKS:
+            raise YooKassaProtocolError(
+                "YooKassa response contained an excessive amount"
+            )
+        return parsed_kopecks
 
     @staticmethod
     def _parse_provider_https_url(value: object) -> str:
-        if not isinstance(value, str) or not value:
+        validated = _strict_https_url(value, max_length=MAX_PROVIDER_URL_LENGTH)
+        if validated is None:
             raise YooKassaProtocolError(
                 "YooKassa response contained an invalid provider url"
             )
-        try:
-            parsed = urlsplit(value)
-        except ValueError:
-            raise YooKassaProtocolError(
-                "YooKassa response contained an invalid provider url"
-            ) from None
-        if parsed.scheme.lower() != "https" or not parsed.hostname:
-            raise YooKassaProtocolError(
-                "YooKassa response contained an invalid provider url"
-            )
-        if parsed.username is not None or parsed.password is not None:
-            raise YooKassaProtocolError(
-                "YooKassa response contained an invalid provider url"
-            )
-        return value
+        return validated[0]
 
     @staticmethod
     def _extract_provider_error_code(response: httpx.Response) -> str | None:
@@ -582,6 +797,14 @@ class YooKassaClient:
         return value
 
     @staticmethod
+    def _validate_expected_test_mode(value: bool) -> bool:
+        # An explicit boolean is required. Coercing None, a string or an
+        # integer would silently select live mode for a mistyped value.
+        if not isinstance(value, bool):
+            raise YooKassaInvalidInputError("expected test mode must be a boolean")
+        return value
+
+    @staticmethod
     def _validate_timeout(value: float) -> float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise YooKassaInvalidInputError("timeout must be a number of seconds")
@@ -596,69 +819,61 @@ class YooKassaClient:
     def _normalize_allowed_hosts(
         allowed_return_url_hosts: frozenset[str] | None,
     ) -> frozenset[str] | None:
+        """Validate the trusted return host allowlist without weakening it.
+
+        Every configured entry is preserved and validated. Entries are matched
+        as a whole host: a subdomain or a lookalike host is never accepted.
+        """
         if allowed_return_url_hosts is None:
             return None
-        normalized = frozenset(
-            host.strip().lower() for host in allowed_return_url_hosts if host.strip()
-        )
+        normalized: set[str] = set()
+        for host in allowed_return_url_hosts:
+            if not isinstance(host, str):
+                raise YooKassaInvalidInputError(
+                    "allowed return url hosts must be strings"
+                )
+            candidate = host.strip().lower()
+            if not candidate:
+                raise YooKassaInvalidInputError(
+                    "allowed return url hosts must not contain empty entries"
+                )
+            if not _is_plain_dns_host(candidate):
+                raise YooKassaInvalidInputError(
+                    "allowed return url host has an invalid format"
+                )
+            normalized.add(candidate)
         if not normalized:
             raise YooKassaInvalidInputError(
                 "allowed return url hosts must not be empty when provided"
             )
-        return normalized
+        return frozenset(normalized)
 
     @staticmethod
     def _validate_idempotency_key(value: str) -> str:
         if not isinstance(value, str):
             raise YooKassaInvalidInputError("idempotency key must be a string")
-        if not value or len(value) > MAX_IDEMPOTENCY_KEY_LENGTH:
-            raise YooKassaInvalidInputError("idempotency key has an invalid length")
-        if value != value.strip():
+        if not _IDEMPOTENCY_KEY_PATTERN.fullmatch(value):
             raise YooKassaInvalidInputError(
-                "idempotency key must not have surrounding whitespace"
-            )
-        if any(ord(character) < 0x20 or ord(character) == 0x7F for character in value):
-            raise YooKassaInvalidInputError(
-                "idempotency key must not contain control characters"
+                "idempotency key must match the provider schema: 1 to 64 characters "
+                "from 0-9, a-z, A-Z, '+', '-', '_' and '.'"
             )
         return value
 
     def _validate_return_url(self, value: str) -> str:
-        if not isinstance(value, str):
-            raise YooKassaInvalidInputError("return url must be a string")
-        if not value or len(value) > MAX_RETURN_URL_LENGTH:
-            raise YooKassaInvalidInputError("return url has an invalid length")
-        if value != value.strip():
+        validated = _strict_https_url(value, max_length=MAX_RETURN_URL_LENGTH)
+        if validated is None:
             raise YooKassaInvalidInputError(
-                "return url must not have surrounding whitespace"
+                "return url must be an absolute HTTPS URL without whitespace, "
+                "control characters, backslashes, user info, a fragment or a "
+                "malformed port"
             )
-        if any(
-            character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F
-            for character in value
-        ):
-            raise YooKassaInvalidInputError(
-                "return url must not contain whitespace or control characters"
-            )
-        try:
-            parsed = urlsplit(value)
-        except ValueError:
-            raise YooKassaInvalidInputError("return url is not a valid URL") from None
-        if parsed.scheme.lower() != "https":
-            raise YooKassaInvalidInputError("return url must use HTTPS")
-        if not parsed.netloc or not parsed.hostname:
-            raise YooKassaInvalidInputError(
-                "return url must be an absolute URL with a host"
-            )
-        if parsed.username is not None or parsed.password is not None:
-            raise YooKassaInvalidInputError("return url must not contain user info")
-        if parsed.fragment:
-            raise YooKassaInvalidInputError("return url must not contain a fragment")
+        url, host = validated
         if (
             self._allowed_return_url_hosts is not None
-            and parsed.hostname.lower() not in self._allowed_return_url_hosts
+            and host not in self._allowed_return_url_hosts
         ):
             raise YooKassaInvalidInputError("return url host is not allowed")
-        return value
+        return url
 
     @staticmethod
     def _validate_payment_id(value: str) -> str:
