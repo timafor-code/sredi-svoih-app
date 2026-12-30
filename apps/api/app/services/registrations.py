@@ -109,6 +109,120 @@ class RegistrationPriceSnapshot:
     currency: str | None
 
 
+@dataclass(frozen=True)
+class PreparedRegistration:
+    """The canonical, validated result of a registration request.
+
+    It carries the server-owned price snapshot of the selected options, so
+    a caller can derive and validate a payable amount from trusted server
+    state alone.
+    """
+
+    event: Event
+    occurrence: EventOccurrence | None
+    selections: tuple[RegistrationSelectionSnapshot, ...]
+    seats_count: int
+
+
+def _selection_snapshot(
+    selection: _PreparedSelection,
+) -> RegistrationSelectionSnapshot:
+    """Return the server-owned price snapshot of one prepared selection."""
+    return RegistrationSelectionSnapshot(
+        option_id=selection.option.id,
+        quantity=selection.quantity,
+        unit_price_amount=selection.option.price_amount,
+        total_amount=selection.option.price_amount * selection.quantity,
+        currency=selection.option.price_currency,
+        is_donation=selection.option.is_donation,
+    )
+
+
+async def prepare_registration(
+    session: AsyncSession,
+    *,
+    event_id: UUID,
+    payload: RegisterEventRequest,
+    member_community_ids: Sequence[UUID] = (),
+    required_registration_mode: str | None = None,
+) -> PreparedRegistration:
+    """Lock and validate a registration request without writing anything.
+
+    It applies the canonical event and occurrence locks, the canonical
+    registration window rules and the canonical participation option
+    validation. The payment checkout uses it to validate a purchase before
+    any row is written, so an amount that cannot be stored never reaches a
+    registration.
+    """
+    event = await _lock_visible_event(session, event_id, member_community_ids)
+    if (
+        required_registration_mode is not None
+        and event.registration_mode != required_registration_mode
+    ):
+        raise _state_conflict(
+            "The registration mode of this event is not available for this flow",
+            code="registration_mode_not_available",
+        )
+    if event.registration_mode not in INTERNAL_REGISTRATION_MODES:
+        raise _validation_error(
+            "Internal registration is not available for this event",
+        )
+
+    has_occurrences = await _event_has_occurrences(session, event.id)
+    if _requires_occurrence(event, payload, has_occurrences=has_occurrences):
+        raise _validation_error("occurrence_id is required for this event")
+    occurrence = await _lock_occurrence(session, event, payload.occurrence_id)
+    prepared, _drafts, seats_count, _legacy = await _prepare_options(
+        session,
+        event,
+        payload,
+    )
+    return PreparedRegistration(
+        event=event,
+        occurrence=occurrence,
+        selections=tuple(_selection_snapshot(item) for item in prepared),
+        seats_count=seats_count,
+    )
+
+
+async def lock_purchase_registrations(
+    session: AsyncSession,
+    *,
+    event_id: UUID,
+    user_id: UUID,
+    occurrence_id: UUID | None,
+    include_inactive: bool = False,
+) -> list[EventRegistration]:
+    """Lock the registrations of one purchase for one user.
+
+    The default covers the canonical duplicate status set. The payment
+    checkout also asks for the registrations outside that set, because a
+    registration that is no longer active can still carry an open payment
+    operation that must not be bypassed.
+    """
+    conditions = [
+        EventRegistration.event_id == event_id,
+        EventRegistration.user_id == user_id,
+        occurrence_match(EventRegistration.occurrence_id, occurrence_id),
+    ]
+    if not include_inactive:
+        conditions.append(
+            EventRegistration.status.in_(DUPLICATE_BLOCKING_REGISTRATION_STATUSES)
+        )
+    return list(
+        await session.scalars(
+            select(EventRegistration)
+            .where(*conditions)
+            .order_by(
+                EventRegistration.registered_at,
+                EventRegistration.created_at,
+                EventRegistration.id,
+            )
+            .with_for_update(),
+        ),
+    )
+
+
 @asynccontextmanager
 async def _transaction_scope(session: AsyncSession) -> AsyncIterator[None]:
     if session.in_transaction():
@@ -200,7 +314,7 @@ def _visible_event_filter(member_community_ids: Sequence[UUID]):
     )
 
 
-def _occurrence_match(column, occurrence_id: UUID | None):
+def occurrence_match(column, occurrence_id: UUID | None):
     if occurrence_id is None:
         return column.is_(None)
     return column == occurrence_id
@@ -300,7 +414,7 @@ async def _lock_existing_active_registration(
     conditions = [
         EventRegistration.event_id == event_id,
         EventRegistration.user_id == user_id,
-        _occurrence_match(EventRegistration.occurrence_id, occurrence_id),
+        occurrence_match(EventRegistration.occurrence_id, occurrence_id),
         EventRegistration.status.in_(DUPLICATE_BLOCKING_REGISTRATION_STATUSES),
     ]
 
@@ -340,40 +454,6 @@ async def _same_free_participation(
         and len(submitted_options) == len(submitted_selections)
         and existing_options == submitted_options
     )
-
-
-async def _lock_matching_registration(
-    session: AsyncSession,
-    *,
-    event_id: UUID,
-    user_id: UUID,
-    occurrence_id: UUID | None,
-    prepared_selections: Sequence[_PreparedSelection],
-    seats_count: int,
-) -> EventRegistration | None:
-    """Return the locked active registration with the same participation.
-
-    This is the canonical duplicate lookup. The payment checkout uses it to
-    reuse the registration of an existing checkout instead of creating a
-    second registration for the same purchase. A registration with a
-    different participation is not a match.
-    """
-    existing = await _lock_existing_active_registration(
-        session,
-        event_id=event_id,
-        user_id=user_id,
-        occurrence_id=occurrence_id,
-    )
-    if existing is None:
-        return None
-    if not await _same_free_participation(
-        session,
-        registration=existing,
-        submitted_selections=prepared_selections,
-        seats_count=seats_count,
-    ):
-        return None
-    return existing
 
 
 async def _classify_free_duplicate(
@@ -680,7 +760,7 @@ async def _taken_capacity_unit_seats(
         .where(
             EventRegistrationCapacityReservation.event_id == event_id,
             EventRegistrationCapacityReservation.capacity_unit_id == capacity_unit_id,
-            _occurrence_match(
+            occurrence_match(
                 EventRegistrationCapacityReservation.occurrence_id,
                 occurrence_id,
             ),
@@ -699,7 +779,7 @@ async def _taken_legacy_seats(
     taken = await session.scalar(
         select(func.coalesce(func.sum(EventRegistration.seats_count), 0)).where(
             EventRegistration.event_id == event_id,
-            _occurrence_match(EventRegistration.occurrence_id, occurrence_id),
+            occurrence_match(EventRegistration.occurrence_id, occurrence_id),
             EventRegistration.status.in_(LEGACY_CAPACITY_STATUSES),
         ),
     )
@@ -1069,7 +1149,6 @@ async def register_user_for_event(
     member_community_ids: Sequence[UUID] = (),
     allow_closed_registration: bool = False,
     confirm_registration_immediately: bool = True,
-    reuse_matching_registration: bool = False,
 ) -> RegistrationWriteResult:
     """Create or return a registration inside the caller's transaction.
 
@@ -1077,10 +1156,6 @@ async def register_user_for_event(
     confirmed as part of its creation. The payment-required flow creates a
     pending registration instead and leaves the confirmation to the
     separately approved confirmation contract.
-
-    The reuse flag returns the existing registration of the same purchase
-    instead of creating a second one. It is used by the payment checkout,
-    which must never create two registrations for one payment.
     """
     if source_channel not in {"mobile", "public_web", "admin"}:
         raise ValueError("unsupported registration source channel")
@@ -1114,21 +1189,6 @@ async def register_user_for_event(
     )
     if existing_registration is not None:
         return RegistrationWriteResult(registration=existing_registration, created=False)
-
-    if reuse_matching_registration:
-        matching_registration = await _lock_matching_registration(
-            session,
-            event_id=event.id,
-            user_id=user.id,
-            occurrence_id=occurrence.id if occurrence is not None else None,
-            prepared_selections=prepared_selections,
-            seats_count=seats_count,
-        )
-        if matching_registration is not None:
-            return RegistrationWriteResult(
-                registration=matching_registration,
-                created=False,
-            )
 
     await _enforce_capacity(
         session,

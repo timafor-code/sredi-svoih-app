@@ -27,6 +27,7 @@ import httpx
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.db.models.core import (
     AppUser,
@@ -44,23 +45,31 @@ from app.db.models.core import (
 from app.db.models.payments import PaymentAttempt
 from app.db.session import AsyncSessionLocal, engine
 from app.schemas.registrations import RegisterEventRequest
+from app.services import payment_checkout as checkout_module
 from app.services import registrations as registrations_service
 from app.services.payment_checkout import (
+    MAX_SELECTION_AMOUNT,
     OUTCOME_PAYMENT_CREATED,
     OUTCOME_PAYMENT_EXISTING,
     RETURN_TARGET_PATH,
     CheckoutAmountError,
+    CheckoutConfigurationError,
+    CheckoutConflictError,
     CheckoutDisabledError,
     CheckoutNotPayableError,
+    CheckoutPersistenceError,
     CheckoutProviderError,
     CheckoutStateError,
     PaymentCheckoutService,
     payable_kopecks_from_snapshot,
+    payable_kopecks_from_selections,
 )
 from app.services.yookassa import (
+    YOOKASSA_PROVIDER_NAME,
     YooKassaClient,
     YooKassaPayment,
     YooKassaPaymentStatus,
+    YooKassaTransportError,
     operation_id_for_idempotency_key,
 )
 
@@ -93,7 +102,12 @@ class _FakeClock:
 
 
 class _StubProvider:
-    """A provider double that records every request it receives."""
+    """A provider double that records every request it receives.
+
+    The double implements the non-secret identity contract of the real
+    adapter, so a test can bind the checkout configuration to it exactly
+    like the canonical adapter does.
+    """
 
     def __init__(
         self,
@@ -101,11 +115,31 @@ class _StubProvider:
         payment: YooKassaPayment | None = None,
         error: Exception | None = None,
         before_return: Any = None,
+        status: YooKassaPaymentStatus = YooKassaPaymentStatus.PENDING,
+        provider_name: str = YOOKASSA_PROVIDER_NAME,
+        merchant_identity: str = _MERCHANT_ID,
+        expected_test_mode: bool = True,
     ) -> None:
         self._payment = payment
         self._error = error
         self._before_return = before_return
+        self._status = status
+        self._provider_name = provider_name
+        self._merchant_identity = merchant_identity
+        self._expected_test_mode = expected_test_mode
         self.calls: list[dict[str, Any]] = []
+
+    @property
+    def provider_name(self) -> str:
+        return self._provider_name
+
+    @property
+    def merchant_identity(self) -> str:
+        return self._merchant_identity
+
+    @property
+    def expected_test_mode(self) -> bool:
+        return self._expected_test_mode
 
     async def create_payment(
         self,
@@ -129,7 +163,7 @@ class _StubProvider:
             return self._payment
         return YooKassaPayment(
             payment_id=_PROVIDER_PAYMENT_ID,
-            status=YooKassaPaymentStatus.PENDING,
+            status=self._status,
             amount_kopecks=amount_kopecks,
             currency="RUB",
             operation_id=operation_id_for_idempotency_key(idempotency_key),
@@ -159,6 +193,46 @@ def _provider_body(
     }
 
 
+class _FailingSession:
+    """A session whose transaction cannot be started.
+
+    The wrapper only fails the transaction scope. The session itself stays
+    usable, so the test can still read the committed rows of the ledger.
+    """
+
+    def __init__(self, inner: AsyncSession, *, fail: bool) -> None:
+        self._inner = inner
+        self._fail = fail
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def __aenter__(self) -> "_FailingSession":
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *args: Any) -> Any:
+        return await self._inner.__aexit__(*args)
+
+    def begin(self) -> Any:
+        if self._fail:
+            raise SQLAlchemyError("the local state could not be written")
+        return self._inner.begin()
+
+
+class _FailingSessionFactory:
+    """A session factory that fails on one chosen session."""
+
+    def __init__(self, inner: Any, *, fail_on_call: int) -> None:
+        self._inner = inner
+        self._fail_on_call = fail_on_call
+        self.calls = 0
+
+    def __call__(self) -> Any:
+        self.calls += 1
+        return _FailingSession(self._inner(), fail=self.calls == self._fail_on_call)
+
+
 class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
     """The checkout contract has to hold on its own."""
 
@@ -176,6 +250,7 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.option_id = uuid4()
         self.price_amount = 1500
         self.foreign_event_ids: list[UUID] = []
+        self.extra_event_ids: list[UUID] = []
         self.clock = _FakeClock(self.now)
 
         async with AsyncSessionLocal() as session:
@@ -296,41 +371,68 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         try:
+            # The cleanup is scoped to the rows of this test. The ledger,
+            # the reservations and the option selections are shared with
+            # the other tests of the disposable database, so an
+            # unrestricted delete would destroy their data.
+            event_ids = [
+                self.event_id,
+                *self.foreign_event_ids,
+                *self.extra_event_ids,
+            ]
+            registration_ids = select(EventRegistration.id).where(
+                EventRegistration.event_id.in_(event_ids)
+            )
             async with AsyncSessionLocal() as session:
                 async with session.begin():
-                    await session.execute(delete(PaymentAttempt))
-                    await session.execute(delete(EventRegistrationCapacityReservation))
-                    await session.execute(delete(EventRegistrationOptionSelection))
+                    await session.execute(
+                        delete(PaymentAttempt).where(
+                            PaymentAttempt.registration_id.in_(registration_ids)
+                        )
+                    )
+                    await session.execute(
+                        delete(EventRegistrationCapacityReservation).where(
+                            EventRegistrationCapacityReservation.registration_id.in_(
+                                registration_ids
+                            )
+                        )
+                    )
+                    await session.execute(
+                        delete(EventRegistrationOptionSelection).where(
+                            EventRegistrationOptionSelection.registration_id.in_(
+                                registration_ids
+                            )
+                        )
+                    )
                     await session.execute(
                         delete(EventRegistration).where(
-                            EventRegistration.event_id == self.event_id
+                            EventRegistration.event_id.in_(event_ids)
                         )
                     )
                     await session.execute(
                         delete(EventParticipationOptionCapacityUnit).where(
-                            EventParticipationOptionCapacityUnit.event_id
-                            == self.event_id
+                            EventParticipationOptionCapacityUnit.event_id.in_(
+                                event_ids
+                            )
                         )
                     )
                     await session.execute(
                         delete(EventParticipationOption).where(
-                            EventParticipationOption.event_id == self.event_id
+                            EventParticipationOption.event_id.in_(event_ids)
                         )
                     )
                     await session.execute(
                         delete(EventCapacityUnit).where(
-                            EventCapacityUnit.event_id == self.event_id
+                            EventCapacityUnit.event_id.in_(event_ids)
                         )
                     )
                     await session.execute(
                         delete(EventOccurrence).where(
-                            EventOccurrence.event_id == self.event_id
+                            EventOccurrence.event_id.in_(event_ids)
                         )
                     )
                     await session.execute(
-                        delete(Event).where(
-                            Event.id.in_([self.event_id, *self.foreign_event_ids])
-                        )
+                        delete(Event).where(Event.id.in_(event_ids))
                     )
                     await session.execute(
                         delete(EventCategory).where(
@@ -366,22 +468,30 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
         clock: Any = None,
         origin: str = _RETURN_ORIGIN,
         merchant_id: str = _MERCHANT_ID,
+        expected_test_mode: bool = True,
+        session_factory: Any = None,
     ) -> PaymentCheckoutService:
         return PaymentCheckoutService(
-            session_factory=AsyncSessionLocal,
+            session_factory=session_factory or AsyncSessionLocal,
             provider=provider,
             merchant_id=merchant_id,
-            expected_test_mode=True,
+            expected_test_mode=expected_test_mode,
             return_origin=origin,
             clock=clock if clock is not None else self.clock,
             enabled=enabled,
         )
 
-    def _adapter(self, handler: Any) -> YooKassaClient:
+    def _adapter(
+        self,
+        handler: Any,
+        *,
+        shop_id: str = _MERCHANT_ID,
+        expected_test_mode: bool = True,
+    ) -> YooKassaClient:
         return YooKassaClient(
-            shop_id=_MERCHANT_ID,
+            shop_id=shop_id,
             secret="test-secret",
-            expected_test_mode=True,
+            expected_test_mode=expected_test_mode,
             allowed_return_url_hosts=frozenset({"payments.example.invalid"}),
             transport=httpx.MockTransport(handler),
         )
@@ -402,6 +512,20 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
                     "option_id": option_id or self.option_id,
                     "quantity": quantity,
                 }
+            ],
+        )
+
+    def _payload_for_option(
+        self,
+        option_id: UUID,
+        *,
+        quantity: int = 1,
+    ) -> RegisterEventRequest:
+        return RegisterEventRequest(
+            occurrence_id=None,
+            seats_count=1,
+            option_selections=[
+                {"option_id": option_id, "quantity": quantity}
             ],
         )
 
@@ -538,6 +662,120 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
                 assert occurrence is not None
                 occurrence.registration_opens_at = opens_at
                 occurrence.registration_closes_at = closes_at
+
+    async def _set_registration_mode(self, mode: str) -> None:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                event = await session.scalar(
+                    select(Event).where(Event.id == self.event_id)
+                )
+                assert event is not None
+                event.registration_mode = mode
+
+    async def _create_option(
+        self,
+        *,
+        price_amount: int,
+        price_currency: str = "RUB",
+        option_type: str = "participation",
+        is_donation: bool = False,
+        counts_toward_capacity: bool = True,
+    ) -> UUID:
+        """Add another participation option to the event of this test."""
+        option_id = uuid4()
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventParticipationOption(
+                        id=option_id,
+                        event_id=self.event_id,
+                        title=f"Option {option_id.hex[:8]}",
+                        price_amount=price_amount,
+                        price_currency=price_currency,
+                        option_type=option_type,
+                        allow_quantity=False,
+                        min_quantity=1,
+                        max_quantity=1,
+                        counts_toward_capacity=counts_toward_capacity,
+                        is_donation=is_donation,
+                        is_active=True,
+                    )
+                )
+                await session.flush()
+                if counts_toward_capacity and not is_donation:
+                    session.add(
+                        EventParticipationOptionCapacityUnit(
+                            id=uuid4(),
+                            event_id=self.event_id,
+                            option_id=option_id,
+                            capacity_unit_id=self.capacity_unit_id,
+                            seats_per_quantity=1,
+                        )
+                    )
+        return option_id
+
+    async def _create_event_with_mode(
+        self,
+        *,
+        mode: str,
+        option_price: int = 1500,
+        option_type: str = "participation",
+        is_donation: bool = False,
+    ) -> tuple[UUID, UUID]:
+        """Add an extra event with its own option and return both ids."""
+        event_id = uuid4()
+        option_id = uuid4()
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    Event(
+                        id=event_id,
+                        community_id=self.community_id,
+                        title="Extra event",
+                        starts_at=self.now + timedelta(days=1),
+                        category="community",
+                        registration_mode=mode,
+                        visibility="public",
+                        status="published",
+                    )
+                )
+                await session.flush()
+                session.add(
+                    EventParticipationOption(
+                        id=option_id,
+                        event_id=event_id,
+                        title="Extra option",
+                        price_amount=option_price,
+                        price_currency="RUB",
+                        option_type=option_type,
+                        allow_quantity=False,
+                        min_quantity=1,
+                        max_quantity=1,
+                        counts_toward_capacity=not is_donation,
+                        is_donation=is_donation,
+                        is_active=True,
+                    )
+                )
+        self.extra_event_ids.append(event_id)
+        return event_id, option_id
+
+    async def _create_registration_with_option(
+        self,
+        option_id: UUID,
+    ) -> EventRegistration:
+        """Create a registration of the event with another selection."""
+        user = await self._user()
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                result = await registrations_service.register_user_for_event(
+                    session,
+                    user=user,
+                    event_id=self.event_id,
+                    payload=self._payload(option_id=option_id),
+                    source_channel="mobile",
+                )
+                registration = result.registration
+        return registration
 
     async def _create_foreign_event(self) -> UUID:
         event_id = uuid4()
@@ -774,17 +1012,25 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
     def test_amount_validation_rejects_invalid_snapshots(self):
         def _snapshot(
             *,
-            amount_rubles: object = 10,
+            quantity: int = 1,
+            unit_price_amount: int = 10,
+            total_amount: int | None = None,
+            amount_rubles: object = None,
             currency: str | None = "RUB",
+            selection_currency: str = "RUB",
         ) -> Any:
+            if total_amount is None:
+                total_amount = unit_price_amount * quantity
+            if amount_rubles is None:
+                amount_rubles = total_amount
             return registrations_service.RegistrationPriceSnapshot(
                 selections=(
                     registrations_service.RegistrationSelectionSnapshot(
                         option_id=self.option_id,
-                        quantity=1,
-                        unit_price_amount=10,
-                        total_amount=10,
-                        currency=currency or "RUB",
+                        quantity=quantity,
+                        unit_price_amount=unit_price_amount,
+                        total_amount=total_amount,
+                        currency=selection_currency,
                         is_donation=False,
                     ),
                 ),
@@ -792,21 +1038,81 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
                 currency=currency,
             )
 
-        self.assertEqual(payable_kopecks_from_snapshot(_snapshot()), 1000)
+        # A valid snapshot is converted with integer arithmetic only.
+        payable = payable_kopecks_from_snapshot(_snapshot())
+        self.assertEqual(payable, 1000)
+        self.assertIsInstance(payable, int)
 
+        # A total that does not match its unit price and its quantity.
+        with self.assertRaises(CheckoutAmountError):
+            payable_kopecks_from_snapshot(_snapshot(total_amount=11))
+        # An aggregate that does not match the sum of the selection totals.
+        with self.assertRaises(CheckoutAmountError):
+            payable_kopecks_from_snapshot(_snapshot(amount_rubles=9))
+        # A negative or a malformed aggregate.
         with self.assertRaises(CheckoutAmountError):
             payable_kopecks_from_snapshot(_snapshot(amount_rubles=-1))
         with self.assertRaises(CheckoutAmountError):
             payable_kopecks_from_snapshot(_snapshot(amount_rubles="10"))
-        # The option price column is a 32 bit integer, so the ledger
-        # bound cannot be reached through the schema. The check stays as
-        # a guard for a wider price type.
+        # A quantity that is not a positive integer.
         with self.assertRaises(CheckoutAmountError):
-            payable_kopecks_from_snapshot(_snapshot(amount_rubles=10**11))
+            payable_kopecks_from_snapshot(_snapshot(quantity=0))
+        # A unit price that is not a valid integer.
         with self.assertRaises(CheckoutAmountError):
-            payable_kopecks_from_snapshot(_snapshot(currency="USD"))
+            payable_kopecks_from_snapshot(_snapshot(unit_price_amount=-10))
+        # A selection total that does not fit the storage of the snapshot.
+        with self.assertRaises(CheckoutAmountError):
+            payable_kopecks_from_snapshot(
+                _snapshot(unit_price_amount=MAX_SELECTION_AMOUNT, quantity=2)
+            )
+        # Selections of different currencies.
+        with self.assertRaises(CheckoutAmountError):
+            payable_kopecks_from_snapshot(
+                _snapshot(currency="RUB", selection_currency="USD")
+            )
+        # A currency that the ledger does not support.
+        with self.assertRaises(CheckoutAmountError):
+            payable_kopecks_from_snapshot(
+                _snapshot(currency="USD", selection_currency="USD")
+            )
+        # A registration without a priced currency.
         with self.assertRaises(CheckoutNotPayableError):
-            payable_kopecks_from_snapshot(_snapshot(amount_rubles=0))
+            payable_kopecks_from_snapshot(_snapshot(currency=None))
+        # A zero due registration is never payable.
+        with self.assertRaises(CheckoutNotPayableError):
+            payable_kopecks_from_snapshot(
+                _snapshot(unit_price_amount=0, amount_rubles=0)
+            )
+
+    def test_several_valid_selections_can_exceed_the_ledger_limit(self):
+        def _selection(total: int) -> Any:
+            return registrations_service.RegistrationSelectionSnapshot(
+                option_id=uuid4(),
+                quantity=1,
+                unit_price_amount=total,
+                total_amount=total,
+                currency="RUB",
+                is_donation=False,
+            )
+
+        # A single selection stays below the limit of the ledger, because
+        # the price of a participation option is a 32 bit integer.
+        single = registrations_service.RegistrationPriceSnapshot(
+            selections=(_selection(2_100_000_000),),
+            amount_rubles=2_100_000_000,
+            currency="RUB",
+        )
+        self.assertEqual(payable_kopecks_from_snapshot(single), 210_000_000_000)
+
+        # Several individually valid selections exceed the limit of the
+        # ledger together, so the aggregate has to be validated as well.
+        aggregate = registrations_service.RegistrationPriceSnapshot(
+            selections=tuple(_selection(2_100_000_000) for _ in range(5)),
+            amount_rubles=10_500_000_000,
+            currency="RUB",
+        )
+        with self.assertRaises(CheckoutAmountError):
+            payable_kopecks_from_snapshot(aggregate)
 
     async def test_zero_due_registration_is_never_sent_to_the_provider(self):
         await self._set_option_price(0)
@@ -1065,7 +1371,7 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
         service = self._service(provider)
         registration = await self._create_pending_registration()
         tampered_digest = hashlib.sha256(b"https://evil.example.invalid").hexdigest()
-        await self._insert_submitting_attempt(registration, digest=tampered_digest)
+        await self._insert_attempt(registration, digest=tampered_digest)
 
         with self.assertRaises(CheckoutStateError):
             await self._checkout(service)
@@ -1078,7 +1384,7 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_foreign_trusted_origin_stops_the_request(self):
         provider = _StubProvider()
         registration = await self._create_pending_registration()
-        await self._insert_submitting_attempt(registration)
+        await self._insert_attempt(registration)
         service = self._service(
             provider,
             origin="https://other.example.invalid",
@@ -1135,7 +1441,7 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
         service = self._service(provider)
 
         registration = await self._create_pending_registration()
-        await self._insert_submitting_attempt(registration)
+        await self._insert_attempt(registration)
 
         result = await self._checkout(service)
 
@@ -1304,6 +1610,489 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(registration.confirmed_at)
         self.assertEqual(registration.payment_status, "pending")
 
+    # a canceled attempt is never replaced ---------------------------
+
+    async def test_an_authoritative_cancellation_does_not_authorize_a_replacement(
+        self,
+    ):
+        provider = _StubProvider(status=YooKassaPaymentStatus.CANCELED)
+        service = self._service(provider)
+
+        first = await self._checkout(service)
+
+        self.assertEqual(first.attempt_state, "canceled")
+        self.assertEqual(len(provider.calls), 1)
+
+        with self.assertRaises(CheckoutConflictError):
+            await self._checkout(service)
+
+        # The canceled attempt keeps its identity and its financial
+        # history, the registration and its capacity hold survive and the
+        # provider is never contacted a second time.
+        attempts = await self._attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].id, first.attempt_id)
+        self.assertEqual(attempts[0].state, "canceled")
+        self.assertEqual(attempts[0].operation_id, first.operation_id)
+        self.assertEqual(attempts[0].idempotency_key, first.idempotency_key)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._registrations()), 1)
+        self.assertEqual(len(await self._reservations()), 1)
+
+    async def test_a_cancellation_after_the_deadline_does_not_authorize_a_replacement(
+        self,
+    ):
+        clock = _FakeClock(self.now)
+        provider = _StubProvider(status=YooKassaPaymentStatus.CANCELED)
+        service = self._service(provider, clock=clock)
+
+        await self._checkout(service)
+
+        clock.move_to(self.now + timedelta(hours=25))
+
+        with self.assertRaises(CheckoutConflictError):
+            await self._checkout(service)
+
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._attempts()), 1)
+        self.assertEqual(len(await self._registrations()), 1)
+        self.assertEqual(len(await self._reservations()), 1)
+
+    # the payment required mode is enforced ----------------------------
+
+    async def test_a_free_event_is_refused_before_a_payment_is_created(self):
+        await self._set_registration_mode("internal_free")
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        with self.assertRaises(HTTPException) as context:
+            await self._checkout(service)
+
+        self.assertEqual(context.exception.status_code, 409)
+        self.assertEqual(
+            context.exception.detail["code"],
+            "registration_mode_not_available",
+        )
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(await self._registrations(), [])
+        self.assertEqual(await self._attempts(), [])
+        self.assertEqual(await self._reservations(), [])
+
+    async def test_a_free_event_with_a_priced_donation_is_refused(self):
+        event_id, option_id = await self._create_event_with_mode(
+            mode="internal_free",
+            option_price=1000,
+            option_type="donation",
+            is_donation=True,
+        )
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        with self.assertRaises(HTTPException) as context:
+            await self._checkout(
+                service,
+                event_id=event_id,
+                payload=self._payload_for_option(option_id),
+            )
+
+        self.assertEqual(context.exception.status_code, 409)
+        self.assertEqual(
+            context.exception.detail["code"],
+            "registration_mode_not_available",
+        )
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(await self._attempts(), [])
+
+    async def test_an_external_event_is_refused(self):
+        event_id, option_id = await self._create_event_with_mode(
+            mode="external_link",
+        )
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        with self.assertRaises(HTTPException) as context:
+            await self._checkout(
+                service,
+                event_id=event_id,
+                payload=self._payload_for_option(option_id),
+            )
+
+        self.assertEqual(context.exception.status_code, 409)
+        self.assertEqual(
+            context.exception.detail["code"],
+            "registration_mode_not_available",
+        )
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(await self._attempts(), [])
+
+    async def test_a_disabled_event_is_refused(self):
+        event_id, option_id = await self._create_event_with_mode(mode="none")
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        with self.assertRaises(HTTPException) as context:
+            await self._checkout(
+                service,
+                event_id=event_id,
+                payload=self._payload_for_option(option_id),
+            )
+
+        self.assertEqual(context.exception.status_code, 409)
+        self.assertEqual(
+            context.exception.detail["code"],
+            "registration_mode_not_available",
+        )
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(await self._attempts(), [])
+
+    # every registration of the purchase is accounted for --------------
+
+    async def test_a_changed_selection_conflicts_with_the_open_operation(self):
+        other_option_id = await self._create_option(price_amount=2500)
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        first = await self._checkout(service)
+
+        with self.assertRaises(CheckoutConflictError):
+            await self._checkout(
+                service,
+                payload=self._payload(option_id=other_option_id),
+            )
+
+        # The original operation is reused and never replaced.
+        repeated = await self._checkout(service)
+        self.assertEqual(repeated.outcome, OUTCOME_PAYMENT_EXISTING)
+        self.assertEqual(repeated.attempt_id, first.attempt_id)
+        self.assertEqual(repeated.idempotency_key, first.idempotency_key)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._attempts()), 1)
+        self.assertEqual(len(await self._registrations()), 1)
+        self.assertEqual(len(await self._reservations()), 1)
+
+    async def test_concurrent_checkouts_with_different_selections_pay_once(self):
+        other_option_id = await self._create_option(price_amount=2500)
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        results = await asyncio.gather(
+            self._checkout(service),
+            self._checkout(
+                service,
+                payload=self._payload(option_id=other_option_id),
+            ),
+            return_exceptions=True,
+        )
+
+        successes = [item for item in results if not isinstance(item, Exception)]
+        failures = [item for item in results if isinstance(item, Exception)]
+        self.assertEqual(len(successes), 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], CheckoutConflictError)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._attempts()), 1)
+        self.assertEqual(len(await self._registrations()), 1)
+        self.assertEqual(len(await self._reservations()), 1)
+
+    async def test_the_matching_registration_is_found_when_a_newer_one_exists(
+        self,
+    ):
+        other_option_id = await self._create_option(price_amount=2500)
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        first = await self._checkout(service)
+        original = (await self._registrations())[0]
+
+        # Another flow creates a newer registration of the same event with
+        # a different selection. The matching registration is the older
+        # one, so it is only found when every registration is accounted for.
+        await self._create_registration_with_option(other_option_id)
+
+        repeated = await self._checkout(service)
+
+        self.assertEqual(repeated.outcome, OUTCOME_PAYMENT_EXISTING)
+        self.assertEqual(repeated.attempt_id, first.attempt_id)
+        self.assertEqual(repeated.registration_id, original.id)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._attempts()), 1)
+        # The original registration is not duplicated and the newer one is
+        # never converted into a paid registration.
+        self.assertEqual(len(await self._registrations()), 2)
+
+    async def test_an_unresolved_attempt_survives_a_changed_registration_status(
+        self,
+    ):
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        registration = await self._create_pending_registration()
+        attempt = await self._insert_attempt(registration, state="unknown")
+
+        # The registration is canceled while its payment operation stays
+        # unresolved.
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                stored = await session.scalar(
+                    select(EventRegistration).where(
+                        EventRegistration.id == registration.id
+                    )
+                )
+                assert stored is not None
+                stored.status = "cancelled"
+                stored.cancelled_at = self.now
+                stored.updated_at = self.now
+
+        result = await self._checkout(service)
+
+        self.assertEqual(result.outcome, OUTCOME_PAYMENT_EXISTING)
+        self.assertEqual(result.attempt_id, attempt.id)
+        self.assertEqual(result.attempt_state, "unknown")
+        self.assertTrue(result.requires_reconciliation)
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(len(await self._attempts()), 1)
+        self.assertEqual(len(await self._registrations()), 1)
+        self.assertEqual(len(await self._reservations()), 1)
+
+    # the merchant identity is bound to the adapter --------------------
+
+    async def test_a_mismatched_merchant_identity_is_refused_before_any_mutation(
+        self,
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("the provider must not be contacted")
+
+        service = self._service(self._adapter(handler, shop_id="shop-999999"))
+
+        with self.assertRaises(CheckoutConfigurationError):
+            await self._checkout(service)
+
+        self.assertEqual(await self._registrations(), [])
+        self.assertEqual(await self._attempts(), [])
+        self.assertEqual(await self._reservations(), [])
+
+    async def test_a_mismatched_provider_mode_is_refused_before_any_mutation(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("the provider must not be contacted")
+
+        service = self._service(
+            self._adapter(handler, expected_test_mode=False),
+            expected_test_mode=True,
+        )
+
+        with self.assertRaises(CheckoutConfigurationError):
+            await self._checkout(service)
+
+        self.assertEqual(await self._registrations(), [])
+        self.assertEqual(await self._attempts(), [])
+        self.assertEqual(await self._reservations(), [])
+
+    async def test_a_matching_adapter_configuration_is_accepted(self):
+        observed: dict[str, Any] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            observed["body"] = payload
+            return httpx.Response(
+                200,
+                json=_provider_body(
+                    amount_value=payload["amount"]["value"],
+                    operation_id=payload["metadata"]["operation_id"],
+                ),
+            )
+
+        service = self._service(self._adapter(handler))
+
+        result = await self._checkout(service)
+
+        self.assertEqual(result.outcome, OUTCOME_PAYMENT_CREATED)
+        attempts = await self._attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].provider, YOOKASSA_PROVIDER_NAME)
+        self.assertEqual(attempts[0].merchant_id, _MERCHANT_ID)
+        self.assertTrue(attempts[0].is_test_mode)
+        self.assertEqual(observed["body"]["amount"]["value"], "1500.00")
+
+    async def test_a_foreign_merchant_in_the_provider_response_is_refused(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            body = _provider_body(
+                amount_value=payload["amount"]["value"],
+                operation_id=payload["metadata"]["operation_id"],
+            )
+            body["recipient"] = {"account_id": "shop-999999"}
+            return httpx.Response(200, json=body)
+
+        service = self._service(self._adapter(handler))
+
+        with self.assertRaises(CheckoutProviderError):
+            await self._checkout(service)
+
+        attempts = await self._attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].state, "unknown")
+
+    # an ambiguous outcome stays recoverable ----------------------------
+
+    async def test_an_interrupted_submission_keeps_the_durable_submitting_state(
+        self,
+    ):
+        async def interrupt() -> None:
+            raise asyncio.CancelledError()
+
+        provider = _StubProvider(before_return=interrupt)
+        service = self._service(provider)
+
+        with self.assertRaises(asyncio.CancelledError):
+            await self._checkout(service)
+
+        attempts = await self._attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].state, "submitting")
+        self.assertIsNotNone(attempts[0].first_submitted_at)
+        self.assertEqual(len(provider.calls), 1)
+
+        # A later checkout never creates a second payment.
+        result = await self._checkout(service)
+        self.assertEqual(result.outcome, OUTCOME_PAYMENT_EXISTING)
+        self.assertEqual(result.attempt_state, "submitting")
+        self.assertTrue(result.requires_reconciliation)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._attempts()), 1)
+
+    async def test_an_accepted_payment_that_cannot_be_persisted_stays_submitting(
+        self,
+    ):
+        provider = _StubProvider()
+        factory = _FailingSessionFactory(AsyncSessionLocal, fail_on_call=3)
+        service = self._service(provider, session_factory=factory)
+
+        with self.assertRaises(CheckoutPersistenceError) as context:
+            await self._checkout(service)
+
+        self.assertEqual(context.exception.provider_payment_id, _PROVIDER_PAYMENT_ID)
+        attempts = await self._attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].state, "submitting")
+        self.assertIsNone(attempts[0].provider_payment_id)
+        self.assertEqual(len(provider.calls), 1)
+
+        # The operation stays recoverable and no second payment is created.
+        repeated = await self._checkout(service)
+        self.assertEqual(repeated.outcome, OUTCOME_PAYMENT_EXISTING)
+        self.assertEqual(repeated.attempt_state, "submitting")
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(await self._attempts()), 1)
+
+    async def test_an_ambiguous_failure_never_overwrites_a_terminal_state(self):
+        async def settle() -> None:
+            # A concurrent reconciliation confirms the payment while the
+            # provider request of this checkout is still in flight.
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    attempt = await session.scalar(
+                        select(PaymentAttempt)
+                        .join(
+                            EventRegistration,
+                            EventRegistration.id == PaymentAttempt.registration_id,
+                        )
+                        .where(EventRegistration.event_id == self.event_id)
+                    )
+                    assert attempt is not None
+                    attempt.state = "succeeded"
+                    attempt.provider_payment_id = _PROVIDER_PAYMENT_ID
+
+        provider = _StubProvider(
+            error=YooKassaTransportError("the request did not complete"),
+            before_return=settle,
+        )
+        service = self._service(provider)
+
+        with self.assertRaises(CheckoutProviderError) as context:
+            await self._checkout(service)
+
+        attempts = await self._attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].state, "succeeded")
+        self.assertIn("preserved", str(context.exception))
+
+    def test_the_documentation_separates_an_unknown_outcome_from_an_interruption(
+        self,
+    ):
+        documentation = checkout_module.__doc__ or ""
+        self.assertIn("unknown", documentation)
+        self.assertIn("submitting", documentation)
+        self.assertIn(
+            "Not every interrupted request can durably record",
+            documentation,
+        )
+
+    # the price snapshot is validated completely ------------------------
+
+    async def test_a_selection_total_above_the_storage_limit_is_refused(self):
+        await self._set_option_price(2_000_000_000)
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        with self.assertRaises(CheckoutAmountError):
+            await self._checkout(service, payload=self._payload(quantity=2))
+
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(await self._registrations(), [])
+        self.assertEqual(await self._attempts(), [])
+        self.assertEqual(await self._reservations(), [])
+
+    async def test_selections_that_exceed_the_ledger_limit_together_are_refused(
+        self,
+    ):
+        option_ids = [
+            await self._create_option(price_amount=2_100_000_000)
+            for _ in range(5)
+        ]
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        payload = RegisterEventRequest(
+            occurrence_id=self.occurrence_id,
+            seats_count=5,
+            option_selections=[
+                {"option_id": option_id, "quantity": 1}
+                for option_id in option_ids
+            ],
+        )
+
+        with self.assertRaises(CheckoutAmountError):
+            await self._checkout(service, payload=payload)
+
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(await self._registrations(), [])
+        self.assertEqual(await self._attempts(), [])
+        self.assertEqual(await self._reservations(), [])
+
+    async def test_options_with_different_currencies_are_refused(self):
+        other_option_id = await self._create_option(
+            price_amount=2500,
+            price_currency="USD",
+        )
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        payload = RegisterEventRequest(
+            occurrence_id=self.occurrence_id,
+            seats_count=2,
+            option_selections=[
+                {"option_id": self.option_id, "quantity": 1},
+                {"option_id": other_option_id, "quantity": 1},
+            ],
+        )
+
+        with self.assertRaises(HTTPException) as context:
+            await self._checkout(service, payload=payload)
+
+        self.assertEqual(context.exception.status_code, 422)
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(await self._attempts(), [])
+
     # pending helpers ---------------------------------------------------
 
     async def _create_pending_registration(self) -> EventRegistration:
@@ -1321,39 +2110,45 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
                 registration = result.registration
         return registration
 
-    async def _insert_submitting_attempt(
+    async def _insert_attempt(
         self,
         registration: EventRegistration,
         *,
+        state: str = "submitting",
         digest: str | None = None,
         origin: str = _RETURN_ORIGIN,
-    ) -> None:
+    ) -> PaymentAttempt:
+        """Store an attempt of the registration in the requested state."""
         idempotency_key = f"chk-{registration.id.hex}-0"
         return_digest = digest or hashlib.sha256(
             f"{origin}{RETURN_TARGET_PATH}".encode("utf-8")
         ).hexdigest()
+        provider_payment_id = (
+            _PROVIDER_PAYMENT_ID
+            if state in ("pending", "waiting_for_capture", "succeeded")
+            else None
+        )
+        attempt = PaymentAttempt(
+            id=uuid4(),
+            registration_id=registration.id,
+            provider=YOOKASSA_PROVIDER_NAME,
+            merchant_id=_MERCHANT_ID,
+            is_test_mode=True,
+            operation_id=UUID(operation_id_for_idempotency_key(idempotency_key)),
+            idempotency_key=idempotency_key,
+            provider_payment_id=provider_payment_id,
+            amount_kopecks=150000,
+            currency="RUB",
+            state=state,
+            first_submitted_at=self.now,
+            idempotency_deadline_at=self.now + timedelta(hours=24),
+            return_target_version=1,
+            return_target_kind="event_registration_payment_return",
+            return_target_path=RETURN_TARGET_PATH,
+            return_url_sha256=return_digest,
+        )
         async with AsyncSessionLocal() as session:
             async with session.begin():
-                attempt = PaymentAttempt(
-                    id=uuid4(),
-                    registration_id=registration.id,
-                    provider="yookassa",
-                    merchant_id=_MERCHANT_ID,
-                    is_test_mode=True,
-                    operation_id=UUID(operation_id_for_idempotency_key(idempotency_key)),
-                    idempotency_key=idempotency_key,
-                    amount_kopecks=150000,
-                    currency="RUB",
-                    state="created",
-                    first_submitted_at=None,
-                    idempotency_deadline_at=None,
-                    return_target_version=1,
-                    return_target_kind="event_registration_payment_return",
-                    return_target_path=RETURN_TARGET_PATH,
-                    return_url_sha256=return_digest,
-                )
                 session.add(attempt)
                 await session.flush()
-                attempt.state = "submitting"
-                attempt.first_submitted_at = self.now
-                attempt.idempotency_deadline_at = self.now + timedelta(hours=24)
+        return attempt

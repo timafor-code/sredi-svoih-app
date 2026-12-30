@@ -18,7 +18,7 @@ What this slice does
   to a later slice.
 * Calculates the payable amount from the server-owned price snapshot of the
   registration and converts it to integer kopecks without floating point
-  arithmetic.
+  arithmetic. The amount is validated before any row is written.
 * Persists a payment attempt in the financial ledger before the provider is
   contacted, and submits the payment outside of any database transaction or
   row lock.
@@ -38,14 +38,30 @@ The fail-closed contract
 Checkout is disabled by default. A disabled service refuses a request
 before it opens a database session and before it calls the provider, so a
 disabled deployment cannot mutate the database or reach the provider at
-all.
+all. The merchant identity and the provider mode of the injected adapter are
+verified against the configuration of the service before the same point, so
+an adapter that authenticates as another merchant can never record a
+payment attempt.
 
 Every provider failure is ambiguous. A timeout, a transport error, an
-unexpected response, a documented refusal and an interrupted submission all
-leave the payment state unknown: the attempt keeps its operation identity,
-its idempotency key and its capacity hold, and it is recorded as
-``unknown``. A failure is never read as a cancellation, and a replacement
-idempotency key is never generated while the outcome is unknown.
+unexpected response and a documented refusal all leave the payment state
+unknown: the attempt keeps its operation identity, its idempotency key and
+its capacity hold. The service records that ambiguity as ``unknown`` when it
+can, and it never reads a failure as a cancellation. An interrupted
+submission is a different state: the attempt stays ``submitting``, because
+the request may or may not have reached the provider, and it requires the
+reconciliation contract. Not every interrupted request can durably record
+an ``unknown`` state: when the database itself is unavailable, the durable
+``submitting`` state is the only state that survives.
+
+The states of an ambiguous attempt
+----------------------------------
+* ``unknown`` is a durably recorded ambiguity. The attempt was submitted
+  and the provider did not confirm the outcome.
+* ``submitting`` is an interrupted or unrecorded submission. The attempt was
+  committed before the provider was contacted, so the outcome was never
+  confirmed and never recorded. Both states require reconciliation, and
+  neither of them authorizes a second payment.
 
 The idempotency window
 ----------------------
@@ -59,12 +75,19 @@ the recovery path.
 
 The identity of a checkout
 --------------------------
-A checkout is identified by the registration it pays for. The registration
-is found through the canonical duplicate lookup, so a repeated checkout of
-the same purchase reuses the same registration, the same capacity hold and
-the same payment attempt instead of creating a second payment. A
-registration that exists without any payment attempt was created by a
-gatewayless flow and is never sent to the provider.
+A checkout is identified by the purchase it pays for: the authenticated
+user, the event, the occurrence and the participation selection. Every
+registration of that purchase is accounted for, not only the most recent
+one. A repeated checkout of the same purchase reuses the original
+registration, the original capacity hold, the original operation identity
+and the original idempotency key. A purchase with a conflicting selection,
+with several matching registrations or with an open payment operation fails
+closed instead of creating a second purchase.
+
+A payment attempt is never replaced. A canceled attempt keeps its
+operation identity, its idempotency key and its financial history, and it
+never authorizes a replacement payment, because the release of a hold and
+the policy for a second purchase are not approved yet.
 
 Activation blockers
 -------------------
@@ -79,10 +102,11 @@ those policies.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final, Protocol
@@ -90,9 +114,10 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models.core import AppUser, EventRegistration
+from app.db.models.core import AppUser, Event, EventRegistration
 from app.db.models.payments import (
     CANCELED_PAYMENT_STATE,
     LEDGER_CURRENCY,
@@ -105,6 +130,7 @@ from app.schemas.registrations import RegisterEventRequest
 from app.services import events as events_service
 from app.services import registrations as registrations_service
 from app.services.yookassa import (
+    YOOKASSA_PROVIDER_NAME,
     YooKassaError,
     YooKassaPayment,
     YooKassaPaymentStatus,
@@ -115,24 +141,26 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "CheckoutAmountError",
+    "CheckoutConfigurationError",
+    "CheckoutConflictError",
     "CheckoutDisabledError",
     "CheckoutNotPayableError",
+    "CheckoutPersistenceError",
     "CheckoutProviderError",
     "CheckoutStateError",
     "IDEMPOTENCY_WINDOW",
+    "MAX_SELECTION_AMOUNT",
     "OUTCOME_PAYMENT_CREATED",
     "OUTCOME_PAYMENT_EXISTING",
     "PaymentCheckoutError",
     "PaymentCheckoutResult",
     "PaymentCheckoutService",
+    "payable_kopecks_from_selections",
     "payable_kopecks_from_snapshot",
     "ProviderPaymentRequest",
     "RETURN_TARGET_KIND",
     "RETURN_TARGET_PATH",
 ]
-
-#: The provider identity that is stored with a payment attempt.
-PROVIDER_NAME: Final = "yookassa"
 
 #: The server-owned kind of the canonical return target.
 RETURN_TARGET_KIND: Final = "event_registration_payment_return"
@@ -153,6 +181,14 @@ IDEMPOTENCY_WINDOW: Final = timedelta(hours=24)
 #: multiplication, so no floating point arithmetic can round an amount.
 KOPECKS_PER_RUBLE: Final = 100
 
+#: The upper bound of one selection total of a registration snapshot.
+#:
+#: The selection snapshot stores the unit price and the total of a
+#: participation option in a 32 bit integer column, so a selection whose
+#: total does not fit can never be persisted. The checkout validates the
+#: limit before a registration is written.
+MAX_SELECTION_AMOUNT: Final = 2**31 - 1
+
 #: The outcome of a checkout that created a payment.
 OUTCOME_PAYMENT_CREATED: Final = "payment_created"
 
@@ -163,7 +199,7 @@ OUTCOME_PAYMENT_EXISTING: Final = "existing_payment"
 #: was never confirmed.
 SUBMITTING_STATE: Final = "submitting"
 
-#: The state of an attempt whose outcome is unknown.
+#: The state of an attempt whose outcome was recorded as unknown.
 UNKNOWN_STATE: Final = "unknown"
 
 #: The states of an attempt that carries a confirmed provider payment.
@@ -190,6 +226,25 @@ class CheckoutDisabledError(PaymentCheckoutError):
     """
 
 
+class CheckoutConfigurationError(PaymentCheckoutError):
+    """The injected adapter does not match the checkout configuration.
+
+    The provider identity, the merchant identity and the provider mode of
+    the adapter are verified before any database mutation and before any
+    provider request, so an adapter that authenticates as another merchant
+    can never record a payment attempt.
+    """
+
+
+class CheckoutConflictError(PaymentCheckoutError):
+    """The request conflicts with an existing financial operation.
+
+    A conflicting participation, several matching registrations, an open
+    payment operation and a canceled payment attempt all fail closed
+    instead of creating a second purchase.
+    """
+
+
 class CheckoutNotPayableError(PaymentCheckoutError):
     """The request is not payable through the provider.
 
@@ -201,8 +256,9 @@ class CheckoutNotPayableError(PaymentCheckoutError):
 class CheckoutAmountError(PaymentCheckoutError):
     """The payable amount is not usable.
 
-    A negative, malformed, unsupported-currency or oversized amount is
-    refused before a provider request is prepared.
+    A negative, malformed, mixed-currency, inconsistent or oversized
+    amount is refused before a provider request is prepared and before a
+    registration is written.
     """
 
 
@@ -217,9 +273,28 @@ class CheckoutStateError(PaymentCheckoutError):
 class CheckoutProviderError(PaymentCheckoutError):
     """The provider request did not produce a trustworthy payment.
 
-    The outcome of the payment is unknown. The attempt is recorded as
-    ``unknown`` and the capacity hold is preserved.
+    The outcome of the payment is unknown. The capacity hold is preserved
+    and the attempt requires reconciliation.
     """
+
+
+class CheckoutPersistenceError(PaymentCheckoutError):
+    """An accepted provider response could not be persisted.
+
+    The attempt keeps its durable ``submitting`` state, so the payment
+    operation stays recoverable and no second payment can be created. The
+    provider payment identity is carried by the error, so the reconciliation
+    path can read the state of the provider payment.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider_payment_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.provider_payment_id = provider_payment_id
 
 
 class ProviderPaymentProvider(Protocol):
@@ -229,7 +304,24 @@ class ProviderPaymentProvider(Protocol):
     :class:`app.services.yookassa.YooKassaClient`. The contract is kept
     narrow on purpose: the service never repeats a request and never
     reconciles a payment by itself.
+
+    The identity properties are non-secret. They bind the checkout
+    configuration to the adapter that actually performs the request, so the
+    ledger can never record a merchant that the provider did not
+    authenticate as.
     """
+
+    @property
+    def provider_name(self) -> str:
+        """The provider identity of the adapter."""
+
+    @property
+    def merchant_identity(self) -> str:
+        """The merchant identity the adapter authenticates as."""
+
+    @property
+    def expected_test_mode(self) -> bool:
+        """The provider mode the adapter expects the provider to report."""
 
     async def create_payment(
         self,
@@ -361,6 +453,14 @@ def _validate_test_mode(value: object) -> bool:
     return value
 
 
+def _validate_provider_name(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("the provider identity must be a non-empty string")
+    if value != value.strip():
+        raise ValueError("the provider identity must not be padded")
+    return value
+
+
 def _idempotency_key(registration_id: UUID, ordinal: int) -> str:
     """Build the server-owned idempotency key of a payment attempt.
 
@@ -372,37 +472,124 @@ def _idempotency_key(registration_id: UUID, ordinal: int) -> str:
     return f"chk-{registration_id.hex}-{ordinal}"
 
 
-def payable_kopecks_from_snapshot(
-    snapshot: registrations_service.RegistrationPriceSnapshot,
+def _same_participation(
+    existing: Sequence[registrations_service.RegistrationSelectionSnapshot],
+    requested: Sequence[registrations_service.RegistrationSelectionSnapshot],
+) -> bool:
+    """Return whether two participation selections describe one purchase."""
+    if len(existing) != len(requested):
+        return False
+    existing_pairs = {(item.option_id, item.quantity) for item in existing}
+    requested_pairs = {(item.option_id, item.quantity) for item in requested}
+    if len(existing_pairs) != len(existing):
+        return False
+    return existing_pairs == requested_pairs
+
+
+def _validated_payable_kopecks(
+    *,
+    selections: Sequence[registrations_service.RegistrationSelectionSnapshot],
+    amount_rubles: int,
+    currency: str | None,
 ) -> int:
-    """Derive the payable amount from the server-owned price snapshot.
+    """Validate a price snapshot and return the payable amount.
 
-    The snapshot holds the exact integer rubles that were stored with
-    the registration. The conversion to kopecks is an integer
-    multiplication, so no floating point arithmetic can round an
-    amount.
+    Every selection is validated on its own: the quantity and the unit
+    price are positive integers, the total matches the unit price and the
+    quantity, the total fits the storage of the registration snapshot and
+    every selection uses one currency. The aggregate has to match the sum
+    of the validated selection totals. Only integer arithmetic is used.
 
-    A negative, malformed, unsupported-currency or oversized amount is
-    refused. A registration that carries no amount at all is not
-    payable, so it is never sent to the provider.
+    A single selection can never reach the amount limit of the ledger,
+    because the price of a participation option is stored in a 32 bit
+    integer column, but several valid selections can exceed that limit
+    together. The aggregate is therefore validated as well.
     """
-    if not snapshot.selections:
+    if not selections:
         raise CheckoutNotPayableError("the registration has no participation option")
-    if snapshot.currency is None:
+    if currency is None:
         raise CheckoutNotPayableError("the registration has no priced currency")
-    if snapshot.currency != LEDGER_CURRENCY:
+    if not isinstance(currency, str) or not currency:
+        raise CheckoutAmountError("the payable currency is malformed")
+
+    total_rubles = 0
+    for selection in selections:
+        quantity = selection.quantity
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
+            raise CheckoutAmountError("a selection quantity is not a positive integer")
+        unit_price = selection.unit_price_amount
+        if isinstance(unit_price, bool) or not isinstance(unit_price, int) or unit_price < 0:
+            raise CheckoutAmountError("a selection unit price is not a valid integer")
+        total = selection.total_amount
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            raise CheckoutAmountError("a selection total is not a valid integer")
+        if total != unit_price * quantity:
+            raise CheckoutAmountError(
+                "a selection total does not match its unit price and quantity"
+            )
+        if total > MAX_SELECTION_AMOUNT:
+            raise CheckoutAmountError(
+                "a selection total exceeds the storage limit of the registration snapshot"
+            )
+        if not isinstance(selection.currency, str) or not selection.currency:
+            raise CheckoutAmountError("a selection currency is malformed")
+        if selection.currency != currency:
+            raise CheckoutAmountError(
+                "the selected participation options must use one currency"
+            )
+        total_rubles += total
+
+    if total_rubles != amount_rubles:
+        raise CheckoutAmountError(
+            "the aggregate amount does not match the sum of the selection totals"
+        )
+    if currency != LEDGER_CURRENCY:
         raise CheckoutAmountError("the payable currency is not supported")
-    amount_rubles = snapshot.amount_rubles
     if isinstance(amount_rubles, bool) or not isinstance(amount_rubles, int):
         raise CheckoutAmountError("the payable amount is malformed")
     if amount_rubles < 0:
         raise CheckoutAmountError("the payable amount is negative")
+
     amount_kopecks = amount_rubles * KOPECKS_PER_RUBLE
     if amount_kopecks <= 0:
         raise CheckoutNotPayableError("the payable amount is zero")
     if amount_kopecks > MAX_LEDGER_AMOUNT_KOPECKS:
         raise CheckoutAmountError("the payable amount exceeds the supported maximum")
     return amount_kopecks
+
+
+def payable_kopecks_from_snapshot(
+    snapshot: registrations_service.RegistrationPriceSnapshot,
+) -> int:
+    """Derive the payable amount from the persisted price snapshot.
+
+    The snapshot holds the exact integer rubles that were stored with the
+    registration, so the amount never comes from a client. The conversion
+    to kopecks is an integer multiplication, so no floating point
+    arithmetic can round an amount.
+    """
+    return _validated_payable_kopecks(
+        selections=snapshot.selections,
+        amount_rubles=snapshot.amount_rubles,
+        currency=snapshot.currency,
+    )
+
+
+def payable_kopecks_from_selections(
+    selections: Sequence[registrations_service.RegistrationSelectionSnapshot],
+) -> int:
+    """Derive the payable amount of a validated registration request.
+
+    The checkout uses it before any row is written, so an amount that
+    cannot be stored never reaches a registration.
+    """
+    amount_rubles = sum(item.total_amount for item in selections)
+    currency = selections[0].currency if selections else None
+    return _validated_payable_kopecks(
+        selections=selections,
+        amount_rubles=amount_rubles,
+        currency=currency,
+    )
 
 
 def _state_for_status(status: YooKassaPaymentStatus) -> str:
@@ -434,6 +621,7 @@ class PaymentCheckoutService:
         return_origin: str,
         clock: Callable[[], datetime],
         enabled: bool = False,
+        provider_name: str = YOOKASSA_PROVIDER_NAME,
     ) -> None:
         if not callable(session_factory):
             raise ValueError("the session factory must be callable")
@@ -445,6 +633,7 @@ class PaymentCheckoutService:
         self._provider = provider
         self._merchant_id = _validate_merchant_id(merchant_id)
         self._expected_test_mode = _validate_test_mode(expected_test_mode)
+        self._provider_name = _validate_provider_name(provider_name)
         self._return_origin = _normalize_trusted_origin(return_origin)
         self._clock = clock
         self._enabled = enabled
@@ -470,6 +659,7 @@ class PaymentCheckoutService:
         """
         if not self._enabled:
             raise CheckoutDisabledError("payment checkout is disabled")
+        self._verify_provider_identity()
 
         now = self._now()
         attempt_id, registration_id, created = await self._commit_attempt(
@@ -489,6 +679,45 @@ class PaymentCheckoutService:
             registration_id=registration_id,
             now=now,
         )
+
+    def _verify_provider_identity(self) -> None:
+        """Bind the configuration of the service to the injected adapter.
+
+        The check runs before the first database statement and before the
+        provider is contacted. The adapter has to authenticate as the
+        configured merchant and has to expect the configured provider mode,
+        otherwise the ledger could record a payment of another merchant.
+        """
+        try:
+            provider_name = self._provider.provider_name
+            merchant_identity = self._provider.merchant_identity
+            expected_test_mode = self._provider.expected_test_mode
+        except AttributeError:
+            raise CheckoutConfigurationError(
+                "the provider adapter does not expose the provider identity contract"
+            ) from None
+        if not isinstance(provider_name, str) or not provider_name:
+            raise CheckoutConfigurationError(
+                "the provider adapter does not expose a provider identity"
+            )
+        if provider_name != self._provider_name:
+            raise CheckoutConfigurationError("the provider adapter serves another provider")
+        if not isinstance(merchant_identity, str) or not merchant_identity:
+            raise CheckoutConfigurationError(
+                "the provider adapter does not expose a merchant identity"
+            )
+        if merchant_identity != self._merchant_id:
+            raise CheckoutConfigurationError(
+                "the provider adapter authenticates as another merchant"
+            )
+        if not isinstance(expected_test_mode, bool):
+            raise CheckoutConfigurationError(
+                "the provider adapter does not expose its provider mode"
+            )
+        if expected_test_mode != self._expected_test_mode:
+            raise CheckoutConfigurationError(
+                "the provider adapter expects another provider mode"
+            )
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -519,6 +748,35 @@ class PaymentCheckoutService:
                     session,
                     user,
                 )
+                prepared = await registrations_service.prepare_registration(
+                    session,
+                    event_id=event_id,
+                    payload=payload,
+                    member_community_ids=member_community_ids,
+                    required_registration_mode=registrations_service.PAID_REGISTRATION_MODE,
+                )
+                # The amount is validated before any row is written, so an
+                # amount that cannot be stored never reaches a registration.
+                payable_kopecks_from_selections(prepared.selections)
+
+                occurrence_id = (
+                    prepared.occurrence.id if prepared.occurrence is not None else None
+                )
+                purchase = await self._resolve_purchase(
+                    session,
+                    user_id=user.id,
+                    event_id=event_id,
+                    occurrence_id=occurrence_id,
+                    requested=prepared.selections,
+                )
+                if purchase is not None:
+                    registration, attempt = purchase
+                    if attempt is not None:
+                        return attempt.id, registration.id, False
+                    raise CheckoutNotPayableError(
+                        "the existing registration is not payable through the provider"
+                    )
+
                 write_result = await registrations_service.register_user_for_event(
                     session,
                     user=user,
@@ -527,7 +785,6 @@ class PaymentCheckoutService:
                     source_channel=source_channel,
                     member_community_ids=member_community_ids,
                     confirm_registration_immediately=False,
-                    reuse_matching_registration=True,
                 )
                 registration = write_result.registration
                 snapshot = await registrations_service.load_registration_price_snapshot(
@@ -535,31 +792,96 @@ class PaymentCheckoutService:
                     registration,
                 )
                 amount_kopecks = payable_kopecks_from_snapshot(snapshot)
-
-                attempts = await self._load_attempts(session, registration.id)
-                active = next(
-                    (attempt for attempt in attempts if attempt.state != CANCELED_PAYMENT_STATE),
-                    None,
-                )
-                if active is not None:
-                    return active.id, registration.id, False
-
-                if not write_result.created and not attempts:
-                    # The registration exists without any payment attempt: it
-                    # was created by a gatewayless flow. It is never sent to
-                    # the provider.
-                    raise CheckoutNotPayableError(
-                        "the existing registration is not payable through the provider"
-                    )
-
                 attempt = await self._create_attempt(
                     session,
                     registration=registration,
                     amount_kopecks=amount_kopecks,
-                    ordinal=len(attempts),
+                    ordinal=0,
                     now=now,
                 )
                 return attempt.id, registration.id, True
+
+    async def _resolve_purchase(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        event_id: UUID,
+        occurrence_id: UUID | None,
+        requested: Sequence[registrations_service.RegistrationSelectionSnapshot],
+    ) -> tuple[EventRegistration, PaymentAttempt | None] | None:
+        """Resolve the existing purchase of this user, if there is one.
+
+        Every registration of the purchase is accounted for, not only the
+        most recent one, and every payment attempt of those registrations
+        is read. An open payment operation of another selection, several
+        matching registrations and a canceled payment attempt of a matching
+        registration fail closed. A registration of another selection
+        without a payment operation is a different purchase: it neither
+        blocks this checkout nor is it reused.
+        """
+        registrations = await registrations_service.lock_purchase_registrations(
+            session,
+            event_id=event_id,
+            user_id=user_id,
+            occurrence_id=occurrence_id,
+            include_inactive=True,
+        )
+        matches: list[tuple[EventRegistration, PaymentAttempt | None]] = []
+
+        for registration in registrations:
+            snapshot = await registrations_service.load_registration_price_snapshot(
+                session,
+                registration,
+            )
+            same = _same_participation(snapshot.selections, requested)
+            attempts = await self._load_attempts(session, registration.id)
+            open_attempt = next(
+                (attempt for attempt in attempts if attempt.state != CANCELED_PAYMENT_STATE),
+                None,
+            )
+            if open_attempt is not None:
+                if not same:
+                    # An unresolved payment operation of another selection is
+                    # never bypassed by a new checkout.
+                    raise CheckoutConflictError(
+                        "another registration of this purchase has an open payment operation"
+                    )
+                matches.append((registration, open_attempt))
+                continue
+            if not same:
+                # A registration of another selection without a payment
+                # operation is a different purchase. It neither blocks this
+                # checkout nor is it reused.
+                continue
+            if (
+                registration.status
+                not in registrations_service.DUPLICATE_BLOCKING_REGISTRATION_STATUSES
+            ):
+                # The registration is not active and it carries no open
+                # payment operation, so it does not belong to this purchase.
+                continue
+            if attempts:
+                # Every attempt of the registration was canceled. A canceled
+                # attempt never authorizes a replacement payment.
+                raise CheckoutConflictError(
+                    "the payment attempt of this purchase was canceled; "
+                    "a replacement payment is not authorized"
+                )
+            matches.append((registration, None))
+
+        if len(matches) > 1:
+            raise CheckoutConflictError(
+                "several registrations of this purchase match the request"
+            )
+        if not matches:
+            return None
+        registration, attempt = matches[0]
+        if attempt is None:
+            # The registration was created by a gatewayless flow. It is
+            # never converted into a paid registration.
+            return registration, None
+        return registration, attempt
 
     async def _load_attempts(
         self,
@@ -589,7 +911,7 @@ class PaymentCheckoutService:
         The attempt is committed with the submission timestamp and the
         conservative deadline of the idempotency window before the provider
         is contacted, so an interrupted submission is always recognizable
-        as an unknown outcome.
+        as an operation whose outcome was never confirmed.
         """
         idempotency_key = _idempotency_key(registration.id, ordinal)
         operation_id = UUID(operation_id_for_idempotency_key(idempotency_key))
@@ -597,7 +919,7 @@ class PaymentCheckoutService:
         attempt = PaymentAttempt(
             id=uuid4(),
             registration_id=registration.id,
-            provider=PROVIDER_NAME,
+            provider=self._provider_name,
             merchant_id=self._merchant_id,
             is_test_mode=self._expected_test_mode,
             operation_id=operation_id,
@@ -652,6 +974,10 @@ class PaymentCheckoutService:
         *,
         check_deadline: bool = True,
     ) -> ProviderPaymentRequest:
+        if attempt.provider != self._provider_name:
+            raise CheckoutStateError(
+                "the provider of the attempt does not match the configured provider"
+            )
         if attempt.merchant_id != self._merchant_id:
             raise CheckoutStateError(
                 "the merchant identity of the attempt does not match the configured merchant"
@@ -721,6 +1047,8 @@ class PaymentCheckoutService:
         outcome: the operation identity, the idempotency key and the
         capacity hold are preserved.
         """
+        payment: YooKassaPayment | None = None
+        state: str | None = None
         try:
             payment = await self._provider.create_payment(
                 amount_kopecks=request.amount_kopecks,
@@ -728,19 +1056,49 @@ class PaymentCheckoutService:
                 return_url=request.return_url,
             )
             self._verify_payment(payment, request)
-        except YooKassaError:
-            logger.warning("the payment attempt %s has an unknown outcome", attempt_id)
-            await self._record_unknown(attempt_id, now=now)
-            raise CheckoutProviderError(
-                "the outcome of the payment is unknown"
-            ) from None
-        except CheckoutProviderError:
-            logger.warning("the payment attempt %s has an unknown outcome", attempt_id)
-            await self._record_unknown(attempt_id, now=now)
+            state = _state_for_status(payment.status)
+        except asyncio.CancelledError:
+            # A cancelled request is not an outcome this service may record.
+            # The durable submitting state stays and the operation keeps its
+            # identity, its idempotency key and its capacity hold.
             raise
+        except (YooKassaError, CheckoutProviderError):
+            state = None
 
-        state = _state_for_status(payment.status)
-        await self._record_payment(attempt_id, payment, state=state, now=now)
+        if state is None or payment is None:
+            recorded = await self._record_unknown(attempt_id, now=now)
+            if recorded == "recorded":
+                message = "the outcome of the payment is unknown and is recorded as unknown"
+            elif recorded == "preserved":
+                message = (
+                    "the outcome of the payment is unknown and the recorded state "
+                    "of the attempt was preserved"
+                )
+            else:
+                message = (
+                    "the outcome of the payment is unknown and could not be recorded; "
+                    "the attempt remains in its submitted state"
+                )
+            raise CheckoutProviderError(message) from None
+
+        try:
+            await self._record_payment(attempt_id, payment, state=state, now=now)
+        except CheckoutStateError:
+            raise
+        except SQLAlchemyError:
+            # The provider accepted the payment but the local state could
+            # not be written. The attempt keeps its durable submitting state,
+            # so the operation stays recoverable and no second payment can
+            # be created for it.
+            logger.warning(
+                "the accepted payment response of a payment attempt could not be persisted"
+            )
+            raise CheckoutPersistenceError(
+                "the accepted provider response could not be persisted; "
+                "the attempt requires reconciliation",
+                provider_payment_id=payment.payment_id,
+            ) from None
+
         return PaymentCheckoutResult(
             outcome=OUTCOME_PAYMENT_CREATED,
             registration_id=registration_id,
@@ -763,8 +1121,9 @@ class PaymentCheckoutService:
         """Refuse a provider response that does not match the request."""
         if not isinstance(payment, YooKassaPayment):
             raise CheckoutProviderError("the provider returned an unexpected payment")
-        if not isinstance(payment.payment_id, str) or not _PROVIDER_PAYMENT_ID_PATTERN.fullmatch(
-            payment.payment_id
+        if (
+            not isinstance(payment.payment_id, str)
+            or not _PROVIDER_PAYMENT_ID_PATTERN.fullmatch(payment.payment_id)
         ):
             raise CheckoutProviderError("the provider returned an invalid payment id")
         if payment.amount_kopecks != request.amount_kopecks:
@@ -804,26 +1163,41 @@ class PaymentCheckoutService:
                 attempt.state = state
                 attempt.updated_at = now
 
-    async def _record_unknown(self, attempt_id: UUID, *, now: datetime) -> None:
+    async def _record_unknown(self, attempt_id: UUID, *, now: datetime) -> str:
         """Record an ambiguous submission outcome.
 
         The attempt keeps its operation identity, its idempotency key and
         its capacity hold. It is never canceled here: only the separately
         approved cancellation contract may release the hold.
+
+        The result reports what happened to the durable state: ``recorded``
+        when the ambiguity was persisted, ``preserved`` when the attempt
+        already carried a state that must not be overwritten, and
+        ``unavailable`` when the database could not be written. In the last
+        case the attempt keeps its durable ``submitting`` state.
         """
-        async with self._session_factory() as session:
-            async with session.begin():
-                attempt = await session.scalar(
-                    select(PaymentAttempt)
-                    .where(PaymentAttempt.id == attempt_id)
-                    .with_for_update(),
-                )
-                if attempt is None:
-                    return
-                if attempt.state != SUBMITTING_STATE:
-                    return
-                attempt.state = UNKNOWN_STATE
-                attempt.updated_at = now
+        try:
+            async with self._session_factory() as session:
+                async with session.begin():
+                    attempt = await session.scalar(
+                        select(PaymentAttempt)
+                        .where(PaymentAttempt.id == attempt_id)
+                        .with_for_update(),
+                    )
+                    if attempt is None:
+                        return "preserved"
+                    if attempt.state != SUBMITTING_STATE:
+                        # A confirmed or terminal state is never overwritten
+                        # by an ambiguous failure.
+                        return "preserved"
+                    attempt.state = UNKNOWN_STATE
+                    attempt.updated_at = now
+            return "recorded"
+        except SQLAlchemyError:
+            logger.warning(
+                "the ambiguous outcome of a payment attempt could not be recorded"
+            )
+            return "unavailable"
 
     async def _existing_result(self, attempt_id: UUID) -> PaymentCheckoutResult:
         """Return the safe state of an existing payment attempt.
