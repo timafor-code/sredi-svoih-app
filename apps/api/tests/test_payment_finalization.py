@@ -50,6 +50,7 @@ from app.db.models.payments import (
 from app.db.session import AsyncSessionLocal, engine
 from app.schemas.registrations import RegisterEventRequest
 from app.services import payment_finalization as finalization_module
+from app.services import registrations as registrations_service
 from app.services.payment_checkout import PaymentCheckoutService
 from app.services.payment_finalization import (
     DISPOSITION_ALREADY_FINALIZED,
@@ -59,6 +60,7 @@ from app.services.payment_finalization import (
     DISPOSITION_REQUIRES_RECONCILIATION,
     DISPOSITION_UNSAFE,
     REASON_AMOUNT_MISMATCH,
+    REASON_CAPACITY_CONFLICT,
     REASON_CONFLICTING_OPERATION,
     REASON_DUPLICATE,
     REASON_FOREIGN_SCOPE,
@@ -263,6 +265,54 @@ class _DoctoredAttemptFactory:
 
     def __call__(self) -> _DoctoredAttemptSession:
         return _DoctoredAttemptSession(self._factory(), attempt=self._attempt)
+
+
+class _DoctoredSelectionSession:
+    """A session whose locked selection read carries a malformed topology.
+
+    The database refuses a malformed topology when it is written, so the
+    wrapper proves that the finalization refuses such evidence as well.
+    """
+
+    def __init__(self, inner: Any, *, selection: Any) -> None:
+        self._inner = inner
+        self._selection = selection
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def __aenter__(self) -> "_DoctoredSelectionSession":
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *args: Any) -> Any:
+        return await self._inner.__aexit__(*args)
+
+    def begin(self) -> Any:
+        return self._inner.begin()
+
+    async def scalars(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        entity = None
+        descriptions = getattr(statement, "column_descriptions", None)
+        if descriptions:
+            entity = descriptions[0].get("entity")
+        if entity is EventRegistrationOptionSelection:
+            return [self._selection]
+        return await self._inner.scalars(statement, *args, **kwargs)
+
+
+class _DoctoredSelectionFactory:
+    """A session factory whose locked selection read is doctored."""
+
+    def __init__(self, factory: Any, *, selection: Any) -> None:
+        self._factory = factory
+        self._selection = selection
+
+    def __call__(self) -> _DoctoredSelectionSession:
+        return _DoctoredSelectionSession(
+            self._factory(),
+            selection=self._selection,
+        )
 
 
 class _DoctoredScopeSession:
@@ -626,6 +676,9 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                             counts_toward_capacity=True,
                             seats_count=1,
                             is_donation=False,
+                            capacity_topology_snapshot=self._topology_of(
+                                (self.capacity_unit_id, 1),
+                            ),
                         ),
                         EventRegistrationCapacityReservation(
                             registration_id=self.registration_id,
@@ -739,6 +792,23 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
             enabled=enabled,
         )
 
+    def _topology_of(
+        self,
+        *units: tuple[UUID, int],
+    ) -> list[dict[str, object]]:
+        """Return the durable hold topology of the given capacity units."""
+        return [
+            {
+                "capacity_unit_id": str(capacity_unit_id),
+                "seats_per_quantity": seats_per_quantity,
+            }
+            for capacity_unit_id, seats_per_quantity in units
+        ]
+
+    def _default_topology(self) -> list[dict[str, object]]:
+        """Return the durable hold topology of the mapped option."""
+        return self._topology_of((self.capacity_unit_id, 1))
+
     async def _new_registration(
         self,
         *,
@@ -748,9 +818,24 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         with_selection: bool = True,
         with_reservation: bool = True,
         extra_reservations: Sequence[tuple[UUID, int, int]] = (),
+        topology: Any = _UNSET,
+        quantity: int = 1,
+        selection_seats_count: int | None = None,
     ) -> UUID:
+        """Create a registration with its own durable hold evidence.
+
+        The topology of the selection is the durable proof of the hold of
+        the registration. A missing topology is an unknown topology, an
+        empty topology is a proven legacy hold and a non-empty topology is
+        a proven mapped hold.
+        """
         registration_id = uuid4()
         self.extra_registration_ids.append(registration_id)
+        if topology is _UNSET:
+            topology = self._default_topology()
+        stored_seats = (
+            selection_seats_count if selection_seats_count is not None else quantity
+        )
         async with AsyncSessionLocal() as session:
             async with session.begin():
                 session.add(
@@ -774,13 +859,14 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                             option_id=self.option_id,
                             title_snapshot="Participation",
                             option_type_snapshot="participation",
-                            quantity=1,
+                            quantity=quantity,
                             unit_price_amount=_PRICE_RUBLES,
-                            total_amount=_PRICE_RUBLES,
+                            total_amount=_PRICE_RUBLES * quantity,
                             currency=LEDGER_CURRENCY,
                             counts_toward_capacity=True,
-                            seats_count=1,
+                            seats_count=stored_seats,
                             is_donation=False,
+                            capacity_topology_snapshot=topology,
                         ),
                     )
                 if with_reservation:
@@ -794,9 +880,9 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                             capacity_unit_key_snapshot="seats",
                             capacity_unit_title_snapshot="Seats",
                             option_title_snapshot="Participation",
-                            quantity=1,
+                            quantity=quantity,
                             seats_per_quantity=1,
-                            seats_count=1,
+                            seats_count=quantity,
                         ),
                     )
                 for unit_id, quantity, seats_per_quantity in extra_reservations:
@@ -1034,6 +1120,86 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
 
+    async def _insert_selection(
+        self,
+        *,
+        registration_id: UUID | None = None,
+        option_id: UUID | None = None,
+        quantity: int = 1,
+        seats_count: int = 1,
+        counts_toward_capacity: bool = True,
+        is_donation: bool = False,
+        topology: Any = _UNSET,
+        unit_price_amount: int = _PRICE_RUBLES,
+    ) -> None:
+        """Insert one participation option selection of a registration.
+
+        The stored hold topology is written with the selection, because
+        the topology is write-once: a test never changes the topology of
+        an existing selection.
+        """
+        if topology is _UNSET:
+            topology = self._default_topology()
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventRegistrationOptionSelection(
+                        registration_id=registration_id or self.registration_id,
+                        option_id=(
+                            self.option_id if option_id is None else option_id
+                        ),
+                        title_snapshot="Participation",
+                        option_type_snapshot="participation",
+                        quantity=quantity,
+                        unit_price_amount=unit_price_amount,
+                        total_amount=unit_price_amount * quantity,
+                        currency=LEDGER_CURRENCY,
+                        counts_toward_capacity=counts_toward_capacity,
+                        seats_count=seats_count,
+                        is_donation=is_donation,
+                        capacity_topology_snapshot=topology,
+                    ),
+                )
+
+    async def _insert_reservation(
+        self,
+        *,
+        registration_id: UUID | None = None,
+        option_id: UUID | None = None,
+        capacity_unit_id: UUID | None = None,
+        quantity: int = 1,
+        seats_per_quantity: int = 1,
+        seats_count: int | None = None,
+    ) -> None:
+        """Insert one capacity reservation of a registration."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventRegistrationCapacityReservation(
+                        registration_id=registration_id or self.registration_id,
+                        event_id=self.event_id,
+                        occurrence_id=self.occurrence_id,
+                        capacity_unit_id=(
+                            self.capacity_unit_id
+                            if capacity_unit_id is None
+                            else capacity_unit_id
+                        ),
+                        option_id=(
+                            self.option_id if option_id is None else option_id
+                        ),
+                        capacity_unit_key_snapshot="seats",
+                        capacity_unit_title_snapshot="Seats",
+                        option_title_snapshot="Participation",
+                        quantity=quantity,
+                        seats_per_quantity=seats_per_quantity,
+                        seats_count=(
+                            quantity * seats_per_quantity
+                            if seats_count is None
+                            else seats_count
+                        ),
+                    ),
+                )
+
     async def _insert_refund(self, attempt: PaymentAttempt) -> None:
         key = f"ref-{uuid4().hex[:16]}"
         async with AsyncSessionLocal() as session:
@@ -1096,6 +1262,32 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
         return unit_id
+
+    async def _add_option(
+        self,
+        *,
+        counts_toward_capacity: bool = True,
+    ) -> UUID:
+        """Add another participation option to the event of the test.
+
+        The option is never mapped to a capacity unit, so a registration
+        that selects it owns a legacy hold.
+        """
+        option_id = uuid4()
+        self.extra_option_ids.append(option_id)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventParticipationOption(
+                        id=option_id,
+                        event_id=self.event_id,
+                        title="Unmapped participation",
+                        price_amount=_PRICE_RUBLES,
+                        price_currency=LEDGER_CURRENCY,
+                        counts_toward_capacity=counts_toward_capacity,
+                    ),
+                )
+        return option_id
 
     async def _add_foreign_event(self) -> UUID:
         """Add another event to the community of the test."""
@@ -1622,14 +1814,20 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.reason, REASON_UNSAFE_REGISTRATION)
 
     async def test_a_capacity_conflict_is_refused(self) -> None:
+        """A legacy hold that exceeds the capacity of the event is refused."""
         await self._set_event(capacity=1)
         await self._new_registration(status="confirmed", payment_status="paid")
-        attempt = await self._insert_attempt()
+        registration_id = await self._new_registration(
+            topology=(),
+            with_reservation=False,
+        )
+        attempt = await self._insert_attempt(registration_id=registration_id)
         with self.assertRaises(FinalizationStateError) as caught:
             await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, "capacity_conflict")
-        registration = await self._registration()
+        self.assertEqual(caught.exception.reason, REASON_CAPACITY_CONFLICT)
+        registration = await self._registration(registration_id)
         self.assertEqual(registration.status, "pending")
+        self.assertEqual(registration.payment_status, "pending")
 
     async def test_an_inconsistent_capacity_hold_is_refused(self) -> None:
         async with AsyncSessionLocal() as session:
@@ -1662,38 +1860,18 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         registration = await self._registration()
         self.assertEqual(registration.status, "pending")
 
-    async def test_a_reservation_without_an_option_mapping_is_refused(self) -> None:
-        async with AsyncSessionLocal() as session:
-            async with session.begin():
-                await session.execute(
-                    delete(EventRegistrationCapacityReservation).where(
-                        EventRegistrationCapacityReservation.registration_id
-                        == self.registration_id
-                    ),
-                )
-                session.add(
-                    EventRegistrationCapacityReservation(
-                        registration_id=self.registration_id,
-                        event_id=self.event_id,
-                        occurrence_id=self.occurrence_id,
-                        capacity_unit_id=self.capacity_unit_id,
-                        option_id=None,
-                        capacity_unit_key_snapshot="seats",
-                        capacity_unit_title_snapshot="Seats",
-                        option_title_snapshot=None,
-                        quantity=1,
-                        seats_per_quantity=1,
-                        seats_count=1,
-                    ),
-                )
-        attempt = await self._insert_attempt()
-        with self.assertRaises(FinalizationStateError) as caught:
-            await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
-
-    async def test_a_deleted_mapped_reservation_is_refused(self) -> None:
-        """A mapped reservation that is gone is never a legacy hold."""
+    async def test_a_registration_without_a_capacity_selection_is_refused(
+        self,
+    ) -> None:
+        """A registration that holds no seat that a unit can prove is refused."""
+        await self._delete_selection()
         await self._delete_reservation()
+        await self._insert_selection(
+            seats_count=0,
+            counts_toward_capacity=False,
+            is_donation=True,
+            topology=None,
+        )
         attempt = await self._insert_attempt()
         with self.assertRaises(FinalizationStateError) as caught:
             await self._service().finalize_registration(attempt_id=attempt.id)
@@ -1701,27 +1879,6 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         registration = await self._registration()
         self.assertEqual(registration.status, "pending")
         self.assertEqual(registration.payment_status, "pending")
-
-    async def test_a_registration_without_a_capacity_selection_is_refused(
-        self,
-    ) -> None:
-        await self._delete_reservation()
-        async with AsyncSessionLocal() as session:
-            async with session.begin():
-                await session.execute(
-                    update(EventRegistrationOptionSelection)
-                    .where(
-                        EventRegistrationOptionSelection.registration_id
-                        == self.registration_id
-                    )
-                    .values(seats_count=0),
-                )
-        attempt = await self._insert_attempt()
-        with self.assertRaises(FinalizationStateError) as caught:
-            await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
-        registration = await self._registration()
-        self.assertEqual(registration.status, "pending")
 
     # ------------------------------------------------------------------
     # 7. The idempotency and the concurrency
@@ -1955,7 +2112,11 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         unit_id = await self._add_capacity_unit("vip", "VIP")
         await self._add_mapping(capacity_unit_id=unit_id)
         registration_id = await self._new_registration(
-            extra_reservations=[(unit_id, 1, 1)]
+            extra_reservations=[(unit_id, 1, 1)],
+            topology=self._topology_of(
+                (self.capacity_unit_id, 1),
+                (unit_id, 1),
+            ),
         )
         attempt = await self._insert_attempt(registration_id=registration_id)
         outcome = await self._service().finalize_registration(attempt_id=attempt.id)
@@ -1969,7 +2130,11 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         unit_id = await self._add_capacity_unit("vip", "VIP")
         await self._add_mapping(capacity_unit_id=unit_id)
         registration_id = await self._new_registration(
-            extra_reservations=[(unit_id, 1, 1)]
+            extra_reservations=[(unit_id, 1, 1)],
+            topology=self._topology_of(
+                (self.capacity_unit_id, 1),
+                (unit_id, 1),
+            ),
         )
         await self._delete_reservation_unit(
             registration_id=registration_id,
@@ -1983,67 +2148,241 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(registration.status, "pending")
         self.assertEqual(registration.payment_status, "pending")
 
-    async def test_a_removed_capacity_mapping_is_refused(self) -> None:
-        """A capacity selection without a provable mapping is never finalized."""
-        await self._delete_mapping(capacity_unit_id=self.capacity_unit_id)
+    async def test_a_deleted_mapped_reservation_is_refused(self) -> None:
+        """A mapped reservation that is gone is never a legacy hold."""
+        await self._delete_reservation()
         attempt = await self._insert_attempt()
         with self.assertRaises(FinalizationStateError) as caught:
             await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_HOLD_UNPROVABLE)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
         registration = await self._registration()
         self.assertEqual(registration.status, "pending")
+        self.assertEqual(registration.payment_status, "pending")
 
-    async def test_a_removed_mapping_leaves_an_unexpected_reservation(self) -> None:
-        """A reservation of an unmapped unit is never a legacy hold."""
-        unit_id = await self._add_capacity_unit("vip", "VIP")
-        await self._add_mapping(capacity_unit_id=unit_id)
-        registration_id = await self._new_registration(
-            extra_reservations=[(unit_id, 1, 1)]
-        )
+    async def test_a_removed_capacity_mapping_does_not_affect_the_hold(self) -> None:
+        """A live mapping that was removed after the checkout proves nothing.
+
+        The durable topology of the selection is the proof of the hold, so
+        a mapping that no longer exists never changes it and never
+        releases it.
+        """
         await self._delete_mapping(capacity_unit_id=self.capacity_unit_id)
-        attempt = await self._insert_attempt(registration_id=registration_id)
-        with self.assertRaises(FinalizationStateError) as caught:
-            await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+        attempt = await self._insert_attempt()
+        outcome = await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "confirmed")
+        self.assertEqual(registration.payment_status, "succeeded")
 
-    async def test_a_changed_capacity_mapping_is_refused(self) -> None:
-        """A mapping that no longer reproduces the reservation is refused."""
+    async def test_a_changed_capacity_mapping_does_not_affect_the_hold(self) -> None:
+        """A live mapping that was changed after the checkout proves nothing."""
         await self._set_mapping_seats(
             capacity_unit_id=self.capacity_unit_id,
             seats_per_quantity=2,
         )
         attempt = await self._insert_attempt()
-        with self.assertRaises(FinalizationStateError) as caught:
-            await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+        outcome = await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
         registration = await self._registration()
-        self.assertEqual(registration.status, "pending")
+        self.assertEqual(registration.status, "confirmed")
 
-    async def test_a_mapping_added_after_the_checkout_is_ignored(self) -> None:
-        """A mapping that did not exist at the checkout proves nothing."""
+    async def test_a_mapping_added_after_the_checkout_does_not_affect_the_hold(
+        self,
+    ) -> None:
+        """A mapping that was added after the checkout is not a part of it.
+
+        The new mapping owns no seat of the registration, so the stored
+        hold of the registration stays exactly the hold of its topology.
+        """
         unit_id = await self._add_capacity_unit("vip", "VIP")
         await self._add_mapping(capacity_unit_id=unit_id)
         attempt = await self._insert_attempt()
         outcome = await self._service().finalize_registration(attempt_id=attempt.id)
         self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        self.assertEqual(await self._reservation_count(), 1)
 
-    async def test_a_genuine_legacy_hold_cannot_be_proven(self) -> None:
-        """The durable schema cannot prove a legacy hold, so it is refused.
+    async def test_a_genuine_legacy_hold_is_finalized(self) -> None:
+        """An empty topology proves the legacy hold of a selection.
 
         A legacy hold is an option that was never mapped to a capacity
-        unit. The schema keeps no snapshot of the capacity topology of a
-        registration, so a released hold and a legacy hold are
-        indistinguishable. The hold is therefore refused instead of being
-        guessed.
+        unit. The empty topology of the selection is the durable proof of
+        that hold, and the canonical legacy counter owns its seats.
         """
-        await self._delete_reservation()
-        await self._delete_mapping(capacity_unit_id=self.capacity_unit_id)
+        registration_id = await self._new_registration(
+            topology=(),
+            with_reservation=False,
+        )
+        attempt = await self._insert_attempt(registration_id=registration_id)
+        outcome = await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        registration = await self._registration(registration_id)
+        self.assertEqual(registration.status, "confirmed")
+        self.assertEqual(registration.payment_status, "succeeded")
+
+    async def test_a_mixed_legacy_and_mapped_hold_is_finalized(self) -> None:
+        """A registration may hold a legacy and a mapped seat at once.
+
+        The legacy seats are owned by the canonical legacy counter and the
+        mapped seats are owned by the canonical capacity counter, so no
+        seat is counted twice and the confirmation stays capacity
+        neutral.
+        """
+        unit_id = await self._add_capacity_unit("vip", "VIP")
+        legacy_option_id = await self._add_option()
+        registration_id = await self._new_registration(
+            seats_count=2,
+            with_selection=False,
+            with_reservation=False,
+        )
+        await self._insert_selection(
+            registration_id=registration_id,
+            option_id=legacy_option_id,
+            topology=(),
+            seats_count=1,
+        )
+        await self._insert_selection(
+            registration_id=registration_id,
+            option_id=self.option_id,
+            topology=self._topology_of((unit_id, 1)),
+            seats_count=1,
+        )
+        await self._insert_reservation(
+            registration_id=registration_id,
+            option_id=self.option_id,
+            capacity_unit_id=unit_id,
+        )
+        attempt = await self._insert_attempt(
+            registration_id=registration_id,
+            amount_kopecks=_PRICE_RUBLES * 2 * 100,
+        )
+        outcome = await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        registration = await self._registration(registration_id)
+        self.assertEqual(registration.status, "confirmed")
+        self.assertEqual(registration.seats_count, 2)
+
+    async def test_an_unknown_hold_topology_is_refused(self) -> None:
+        """A selection without a topology never proves a hold.
+
+        A selection that was written before the topology existed keeps an
+        unknown topology, and the live mappings of its option never prove
+        the historical topology of the hold. The hold is therefore
+        refused instead of being guessed.
+        """
+        await self._delete_selection()
+        await self._insert_selection(topology=None)
         attempt = await self._insert_attempt()
         with self.assertRaises(FinalizationStateError) as caught:
             await self._service().finalize_registration(attempt_id=attempt.id)
         self.assertEqual(caught.exception.reason, REASON_HOLD_UNPROVABLE)
         registration = await self._registration()
         self.assertEqual(registration.status, "pending")
+        self.assertEqual(registration.payment_status, "pending")
+
+    async def test_a_cleared_option_is_refused(self) -> None:
+        """A cleared option never becomes a legacy selection.
+
+        The option of a selection may be cleared when the option is
+        deleted. The hold of the selection cannot be proven anymore, so
+        the registration is never finalized.
+        """
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                option = await session.get(
+                    EventParticipationOption,
+                    self.option_id,
+                )
+                assert option is not None
+                await session.delete(option)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_UNPROVABLE)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "pending")
+        self.assertEqual(registration.payment_status, "pending")
+
+    async def test_a_malformed_hold_topology_is_refused(self) -> None:
+        """A hold topology that cannot be read never proves a hold."""
+        selection = EventRegistrationOptionSelection(
+            registration_id=self.registration_id,
+            option_id=self.option_id,
+            title_snapshot="Participation",
+            option_type_snapshot="participation",
+            quantity=1,
+            unit_price_amount=_PRICE_RUBLES,
+            total_amount=_PRICE_RUBLES,
+            currency=LEDGER_CURRENCY,
+            counts_toward_capacity=True,
+            seats_count=1,
+            is_donation=False,
+            capacity_topology_snapshot=[
+                {"capacity_unit_id": "not-a-uuid", "seats_per_quantity": 1},
+            ],
+        )
+        attempt = await self._insert_attempt()
+        service = self._service(
+            session_factory=_DoctoredSelectionFactory(
+                AsyncSessionLocal,
+                selection=selection,
+            ),
+        )
+        with self.assertRaises(FinalizationStateError) as caught:
+            await service.finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_UNPROVABLE)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "pending")
+
+    async def test_a_foreign_capacity_unit_in_the_topology_is_refused(self) -> None:
+        """A capacity unit of another event never covers this registration."""
+        event_id = await self._add_foreign_event()
+        unit_id = await self._add_foreign_capacity_unit(event_id)
+        option_id = await self._add_foreign_option(event_id)
+        await self._delete_selection()
+        await self._delete_reservation()
+        await self._insert_selection(
+            option_id=option_id,
+            topology=self._topology_of((unit_id, 1)),
+        )
+        await self._insert_reservation(
+            option_id=option_id,
+            capacity_unit_id=unit_id,
+        )
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "pending")
+
+    async def test_a_reservation_without_an_option_mapping_is_refused(self) -> None:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(EventRegistrationCapacityReservation).where(
+                        EventRegistrationCapacityReservation.registration_id
+                        == self.registration_id
+                    ),
+                )
+                session.add(
+                    EventRegistrationCapacityReservation(
+                        registration_id=self.registration_id,
+                        event_id=self.event_id,
+                        occurrence_id=self.occurrence_id,
+                        capacity_unit_id=self.capacity_unit_id,
+                        option_id=None,
+                        capacity_unit_key_snapshot="seats",
+                        capacity_unit_title_snapshot="Seats",
+                        option_title_snapshot=None,
+                        quantity=1,
+                        seats_per_quantity=1,
+                        seats_count=1,
+                    ),
+                )
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
 
     async def test_a_reservation_of_another_event_is_refused(self) -> None:
         """A reservation of another event never covers this registration."""
@@ -2073,31 +2412,19 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
             await self._service().finalize_registration(attempt_id=attempt.id)
         self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
 
-    async def test_a_mapping_of_another_event_is_refused(self) -> None:
-        """A capacity mapping of another event never proves a hold."""
-        event_id = await self._add_foreign_event()
-        unit_id = await self._add_foreign_capacity_unit(event_id)
-        option_id = await self._add_foreign_option(event_id)
-        await self._add_mapping(
-            capacity_unit_id=unit_id,
-            option_id=option_id,
-            event_id=event_id,
-            created_at=self.now - timedelta(days=2),
+    async def test_a_reservation_of_an_unmapped_unit_is_refused(self) -> None:
+        """A reservation of a unit that the topology never names is refused."""
+        unit_id = await self._add_capacity_unit("vip", "VIP")
+        await self._add_mapping(capacity_unit_id=unit_id)
+        registration_id = await self._new_registration(
+            extra_reservations=[(unit_id, 1, 1)],
         )
-        async with AsyncSessionLocal() as session:
-            async with session.begin():
-                await session.execute(
-                    update(EventRegistrationOptionSelection)
-                    .where(
-                        EventRegistrationOptionSelection.registration_id
-                        == self.registration_id
-                    )
-                    .values(option_id=option_id)
-                )
-        attempt = await self._insert_attempt()
+        attempt = await self._insert_attempt(registration_id=registration_id)
         with self.assertRaises(FinalizationStateError) as caught:
             await self._service().finalize_registration(attempt_id=attempt.id)
         self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+        registration = await self._registration(registration_id)
+        self.assertEqual(registration.status, "pending")
 
     async def test_a_reservation_without_a_persisted_selection_is_refused(
         self,
@@ -2142,29 +2469,134 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
             await self._service().finalize_registration(attempt_id=attempt.id)
         self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
 
-    async def test_a_donation_selection_cannot_hold_a_seat(self) -> None:
+    async def test_a_donation_selection_holds_no_seat(self) -> None:
         """A donation never establishes a capacity hold."""
-        await self._update_selection(is_donation=True, seats_count=0)
-        attempt = await self._insert_attempt()
-        with self.assertRaises(FinalizationStateError) as caught:
-            await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_HOLD_UNPROVABLE)
+        option_id = await self._add_option()
+        await self._insert_selection(
+            option_id=option_id,
+            topology=None,
+            seats_count=0,
+            counts_toward_capacity=False,
+            is_donation=True,
+        )
+        attempt = await self._insert_attempt(
+            amount_kopecks=_PRICE_RUBLES * 2 * 100,
+        )
+        outcome = await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "confirmed")
+        self.assertEqual(registration.seats_count, 1)
 
-    async def test_a_non_capacity_selection_cannot_hold_a_seat(self) -> None:
+    async def test_a_non_capacity_selection_holds_no_seat(self) -> None:
         """A selection that does not count toward the capacity holds no seat."""
-        await self._update_selection(counts_toward_capacity=False, seats_count=0)
-        attempt = await self._insert_attempt()
-        with self.assertRaises(FinalizationStateError) as caught:
-            await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_HOLD_UNPROVABLE)
+        option_id = await self._add_option(counts_toward_capacity=False)
+        await self._insert_selection(
+            option_id=option_id,
+            topology=None,
+            seats_count=0,
+            counts_toward_capacity=False,
+        )
+        attempt = await self._insert_attempt(
+            amount_kopecks=_PRICE_RUBLES * 2 * 100,
+        )
+        outcome = await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "confirmed")
 
     async def test_a_selection_with_a_wrong_seat_count_is_refused(self) -> None:
         """The seat count of a selection has to be the canonical one."""
-        await self._update_selection(seats_count=2)
+        await self._delete_selection()
+        await self._delete_reservation()
+        await self._set_registration(seats_count=2)
+        await self._insert_selection(
+            quantity=1,
+            seats_count=2,
+            topology=self._default_topology(),
+        )
+        await self._insert_reservation()
         attempt = await self._insert_attempt()
         with self.assertRaises(FinalizationStateError) as caught:
             await self._service().finalize_registration(attempt_id=attempt.id)
         self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "pending")
+
+    def test_the_hold_topology_parser_refuses_a_malformed_topology(self) -> None:
+        """The strict parser refuses every malformed hold topology."""
+        malformed: list[Any] = [
+            {"capacity_unit_id": "not-a-uuid", "seats_per_quantity": 1},
+            {"capacity_unit_id": str(self.capacity_unit_id), "seats_per_quantity": 0},
+            {"capacity_unit_id": str(self.capacity_unit_id), "seats_per_quantity": 1.5},
+            {"capacity_unit_id": str(self.capacity_unit_id)},
+            {
+                "capacity_unit_id": str(self.capacity_unit_id),
+                "seats_per_quantity": 1,
+                "unexpected": 1,
+            },
+            [
+                {
+                    "capacity_unit_id": "not-a-uuid",
+                    "seats_per_quantity": 1,
+                }
+            ],
+            "not-a-list",
+        ]
+        for value in malformed:
+            with self.assertRaises(
+                registrations_service.RegistrationCapacityTopologyError
+            ):
+                registrations_service.parse_capacity_topology_snapshot(value)
+
+    def test_the_hold_topology_parser_reads_the_three_states(self) -> None:
+        """The parser reads the unknown, the legacy and the mapped state."""
+        self.assertIsNone(
+            registrations_service.parse_capacity_topology_snapshot(None)
+        )
+        self.assertEqual(
+            registrations_service.parse_capacity_topology_snapshot([]),
+            (),
+        )
+        entries = registrations_service.parse_capacity_topology_snapshot(
+            [
+                {
+                    "capacity_unit_id": str(self.capacity_unit_id),
+                    "seats_per_quantity": 2,
+                }
+            ]
+        )
+        assert entries is not None
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].capacity_unit_id, self.capacity_unit_id)
+        self.assertEqual(entries[0].seats_per_quantity, 2)
+
+    async def test_the_database_refuses_a_malformed_hold_topology(self) -> None:
+        """The database itself refuses a malformed hold topology."""
+        with self.assertRaises(SQLAlchemyError):
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    session.add(
+                        EventRegistrationOptionSelection(
+                            registration_id=self.registration_id,
+                            option_id=self.option_id,
+                            title_snapshot="Participation",
+                            option_type_snapshot="participation",
+                            quantity=1,
+                            unit_price_amount=_PRICE_RUBLES,
+                            total_amount=_PRICE_RUBLES,
+                            currency=LEDGER_CURRENCY,
+                            counts_toward_capacity=True,
+                            seats_count=1,
+                            is_donation=False,
+                            capacity_topology_snapshot=[
+                                {
+                                    "capacity_unit_id": "not-a-uuid",
+                                    "seats_per_quantity": 1,
+                                },
+                            ],
+                        ),
+                    )
 
     # ------------------------------------------------------------------
     # 12. The already finalized registration
@@ -2574,3 +3006,48 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(registration.payment_status, "succeeded")
         self.assertIsNone(registration.payment_id)
         self.assertEqual(await self._reservation_count(result.registration_id), 1)
+
+    async def test_a_genuine_legacy_checkout_can_be_finalized(self) -> None:
+        """The real checkout of an unmapped option creates a legacy hold.
+
+        The option of the checkout was never mapped to a capacity unit,
+        so the canonical writer stores the empty topology of the selection
+        and no reservation. The empty topology is the durable proof of
+        that legacy hold, so the finalization accepts it.
+        """
+        option_id = await self._add_option()
+        provider = _StubProvider(status=YooKassaPaymentStatus.SUCCEEDED)
+        checkout = PaymentCheckoutService(
+            session_factory=AsyncSessionLocal,
+            provider=provider,
+            merchant_id=_MERCHANT_ID,
+            expected_test_mode=True,
+            return_origin="https://payments.example.invalid",
+            clock=self.clock,
+            enabled=True,
+        )
+        user = await self._add_user()
+        payload = RegisterEventRequest(
+            occurrence_id=self.occurrence_id,
+            seats_count=1,
+            option_selections=[
+                {"option_id": option_id, "quantity": 1},
+            ],
+        )
+        result = await checkout.start_checkout(
+            user=user,
+            event_id=self.event_id,
+            payload=payload,
+            source_channel="mobile",
+        )
+        self.assertEqual(result.attempt_state, "succeeded")
+        self.assertEqual(len(provider.calls), 1)
+
+        outcome = await self._service().finalize_registration(
+            attempt_id=result.attempt_id
+        )
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        registration = await self._registration(result.registration_id)
+        self.assertEqual(registration.status, "confirmed")
+        self.assertEqual(registration.payment_status, "succeeded")
+        self.assertEqual(await self._reservation_count(result.registration_id), 0)

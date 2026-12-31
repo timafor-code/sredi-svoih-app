@@ -5,6 +5,8 @@ from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+import re
+from typing import Final
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -1272,6 +1274,18 @@ async def register_user_for_event(
     return RegistrationWriteResult(registration=registration, created=True)
 
 
+def _price_snapshot_of(
+    selections: Sequence[RegistrationSelectionSnapshot],
+) -> RegistrationPriceSnapshot:
+    """Return the price snapshot of the given selection snapshots."""
+    stored = tuple(selections)
+    return RegistrationPriceSnapshot(
+        selections=stored,
+        amount_rubles=sum(selection.total_amount for selection in stored),
+        currency=stored[0].currency if stored else None,
+    )
+
+
 async def load_registration_price_snapshot(
     session: AsyncSession,
     registration: EventRegistration,
@@ -1290,21 +1304,18 @@ async def load_registration_price_snapshot(
             .order_by(EventRegistrationOptionSelection.id),
         ),
     )
-    selections = tuple(
-        RegistrationSelectionSnapshot(
-            option_id=row.option_id,
-            quantity=row.quantity,
-            unit_price_amount=row.unit_price_amount,
-            total_amount=row.total_amount,
-            currency=row.currency,
-            is_donation=row.is_donation,
+    return _price_snapshot_of(
+        tuple(
+            RegistrationSelectionSnapshot(
+                option_id=row.option_id,
+                quantity=row.quantity,
+                unit_price_amount=row.unit_price_amount,
+                total_amount=row.total_amount,
+                currency=row.currency,
+                is_donation=row.is_donation,
+            )
+            for row in rows
         )
-        for row in rows
-    )
-    return RegistrationPriceSnapshot(
-        selections=selections,
-        amount_rubles=sum(row.total_amount for row in selections),
-        currency=selections[0].currency if selections else None,
     )
 
 
@@ -1346,13 +1357,17 @@ class RegistrationCapacityReservationEvidence:
 
 
 @dataclass(frozen=True)
-class RegistrationCapacityMappingEvidence:
-    """The durable evidence of one capacity mapping of an option."""
+class RegistrationCapacityTopologyEntry:
+    """One capacity unit of the durable hold topology of a selection.
+
+    The entry names the capacity unit that the option reserved and the
+    seats that the unit holds per quantity. It is the durable evidence
+    of a mapped hold, because it was stored with the selection at the
+    moment the hold was written.
+    """
 
     capacity_unit_id: UUID
     seats_per_quantity: int
-    event_id: UUID
-    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -1371,13 +1386,139 @@ class RegistrationCapacityEvidence:
 
 @dataclass(frozen=True)
 class RegistrationSelectionEvidence:
-    """The durable evidence of one participation option selection."""
+    """The durable evidence of one participation option selection.
+
+    The evidence carries the persisted price of the selection and the
+    durable hold topology of the selection. The topology is the only
+    proof of the capacity hold of the selection: the current capacity
+    mappings of an option are mutable and therefore never prove what a
+    hold looked like when it was written.
+    """
 
     option_id: UUID | None
     quantity: int
     seats_count: int
     is_donation: bool
     counts_toward_capacity: bool
+    unit_price_amount: int
+    total_amount: int
+    currency: str
+    #: The durable hold topology of the selection. A missing topology is
+    #: an unknown topology, an empty topology is a proven legacy hold and
+    #: a non-empty topology is a proven mapped hold.
+    capacity_topology: tuple[RegistrationCapacityTopologyEntry, ...] | None
+
+
+class RegistrationCapacityTopologyError(RuntimeError):
+    """The stored hold topology of a selection is malformed.
+
+    The error never carries the stored value, a database statement, a
+    database parameter or personal information. A malformed topology is
+    never repaired and never reconstructed from the current capacity
+    mappings: the hold that it describes cannot be proven.
+    """
+
+
+#: The canonical identifier format of a capacity unit.
+_CANONICAL_CAPACITY_UNIT_ID_PATTERN: Final = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+
+
+def parse_capacity_topology_snapshot(
+    value: object,
+) -> tuple[RegistrationCapacityTopologyEntry, ...] | None:
+    """Return the parsed hold topology of one selection.
+
+    The topology is the durable evidence of the capacity hold of the
+    selection. Its three states are:
+
+    * a missing topology - the selection owns no topology. The selection
+      reserves no seat, so no capacity unit applies to it, or the row was
+      written before the topology existed and therefore never proves a
+      hold.
+    * an empty topology - the selection reserves seats, but its option was
+      never mapped to a capacity unit. This is a proven legacy hold.
+    * a non-empty topology - the capacity units that the option reserved
+      and the seats that every unit holds per quantity.
+
+    A malformed topology is refused: a value that is not an array, an
+    entry that is not an object, an unexpected key, a missing key, an
+    identifier that is not a canonical UUID, a seat count that is not a
+    positive integer and a capacity unit that is stored twice are all
+    refused. The topology is never reconstructed from the current
+    capacity mappings.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise RegistrationCapacityTopologyError(
+            "the hold topology of a selection is not an array"
+        )
+
+    entries: list[RegistrationCapacityTopologyEntry] = []
+    seen_unit_ids: set[UUID] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise RegistrationCapacityTopologyError(
+                "the hold topology of a selection is not an array of objects"
+            )
+        if set(item) != {"capacity_unit_id", "seats_per_quantity"}:
+            raise RegistrationCapacityTopologyError(
+                "the hold topology of a selection has an unexpected shape"
+            )
+        unit_id = item["capacity_unit_id"]
+        if not isinstance(unit_id, str) or not _CANONICAL_CAPACITY_UNIT_ID_PATTERN.fullmatch(
+            unit_id
+        ):
+            raise RegistrationCapacityTopologyError(
+                "the capacity unit of the hold topology is not a canonical identifier"
+            )
+        seats_per_quantity = item["seats_per_quantity"]
+        if (
+            isinstance(seats_per_quantity, bool)
+            or not isinstance(seats_per_quantity, int)
+            or seats_per_quantity < 1
+        ):
+            raise RegistrationCapacityTopologyError(
+                "the seats of the hold topology are not a positive integer"
+            )
+        capacity_unit_id = UUID(unit_id)
+        if capacity_unit_id in seen_unit_ids:
+            raise RegistrationCapacityTopologyError(
+                "the capacity unit of the hold topology is stored twice"
+            )
+        seen_unit_ids.add(capacity_unit_id)
+        entries.append(
+            RegistrationCapacityTopologyEntry(
+                capacity_unit_id=capacity_unit_id,
+                seats_per_quantity=seats_per_quantity,
+            )
+        )
+    return tuple(entries)
+
+
+def registration_price_snapshot(
+    selections: Sequence[RegistrationSelectionEvidence],
+) -> RegistrationPriceSnapshot:
+    """Return the price snapshot of locked selection evidence.
+
+    The snapshot is derived from the locked evidence of the selections, so
+    the payable amount of a registration and the capacity hold of the
+    same registration are proven by the same read.
+    """
+    snapshot_selections = tuple(
+        RegistrationSelectionSnapshot(
+            option_id=selection.option_id,
+            quantity=selection.quantity,
+            unit_price_amount=selection.unit_price_amount,
+            total_amount=selection.total_amount,
+            currency=selection.currency,
+            is_donation=selection.is_donation,
+        )
+        for selection in selections
+    )
+    return _price_snapshot_of(snapshot_selections)
 
 
 async def lock_registration_scope(
@@ -1507,62 +1648,25 @@ async def load_registration_capacity_evidence(
     )
 
 
-async def load_option_capacity_mappings(
-    session: AsyncSession,
-    *,
-    option_ids: Sequence[UUID],
-    not_later_than: datetime,
-) -> dict[UUID, tuple[RegistrationCapacityMappingEvidence, ...]]:
-    """Load the capacity mappings that existed when a registration was created.
-
-    A mapping is only a part of the expected hold of a registration when
-    it existed before that registration was created. A mapping that was
-    added afterwards cannot be a part of the hold of that registration.
-
-    The durable schema does not keep the capacity topology of a
-    registration, so the mappings of an option are the only evidence of the
-    units that the option reserved. A mapping that was removed after the
-    registration was created is therefore not proof of anything either: the
-    absence of a mapping never proves that a hold was a legacy hold.
-    """
-    if not option_ids:
-        return {}
-    rows = list(
-        await session.scalars(
-            select(EventParticipationOptionCapacityUnit)
-            .where(
-                EventParticipationOptionCapacityUnit.option_id.in_(option_ids),
-                EventParticipationOptionCapacityUnit.created_at <= not_later_than,
-            )
-            .order_by(
-                EventParticipationOptionCapacityUnit.option_id,
-                EventParticipationOptionCapacityUnit.capacity_unit_id,
-            ),
-        ),
-    )
-    grouped: dict[UUID, list[RegistrationCapacityMappingEvidence]] = defaultdict(list)
-    for row in rows:
-        grouped[row.option_id].append(
-            RegistrationCapacityMappingEvidence(
-                capacity_unit_id=row.capacity_unit_id,
-                seats_per_quantity=row.seats_per_quantity,
-                event_id=row.event_id,
-                created_at=row.created_at,
-            )
-        )
-    return {option_id: tuple(items) for option_id, items in grouped.items()}
-
-
 async def load_registration_selection_evidence(
     session: AsyncSession,
     *,
     registration: EventRegistration,
 ) -> tuple[RegistrationSelectionEvidence, ...]:
-    """Load the durable participation option selections of one registration.
+    """Load and lock the durable participation option selections.
 
     The selections are the original participation of a registration. They
     are the trusted comparison for the capacity reservations of the same
     registration.
+
+    The selections are locked and read again under their own lock, so the
+    price snapshot and the hold topology of the same registration are
+    proven by one consistent read. A concurrent release of a hold cannot
+    pass the validation of a reader of the same hold.
+
+    The stored hold topology of a selection is parsed strictly. A
+    malformed topology raises a topology error, because a hold that
+    cannot be read cannot be proven.
     """
     rows = list(
         await session.scalars(
@@ -1570,7 +1674,9 @@ async def load_registration_selection_evidence(
             .where(
                 EventRegistrationOptionSelection.registration_id == registration.id,
             )
-            .order_by(EventRegistrationOptionSelection.id),
+            .order_by(EventRegistrationOptionSelection.id)
+            .with_for_update()
+            .execution_options(populate_existing=True),
         ),
     )
     return tuple(
@@ -1580,6 +1686,12 @@ async def load_registration_selection_evidence(
             seats_count=row.seats_count,
             is_donation=row.is_donation,
             counts_toward_capacity=row.counts_toward_capacity,
+            unit_price_amount=row.unit_price_amount,
+            total_amount=row.total_amount,
+            currency=row.currency,
+            capacity_topology=parse_capacity_topology_snapshot(
+                row.capacity_topology_snapshot,
+            ),
         )
         for row in rows
     )

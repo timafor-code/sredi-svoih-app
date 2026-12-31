@@ -30,7 +30,10 @@ payment attempt is locked after the registration and the capacity evidence
 after the attempt, so the ledger never runs ahead of the registration it
 pays for. Every row is re-read and validated under its own lock, so the
 authoritative values are the validated ones, and the scope of a locked
-registration is revalidated before anything is confirmed.
+registration is revalidated before anything is confirmed. The selection
+evidence and the reservation evidence are both locked, so the payable
+amount and the capacity hold of a registration are proven by one
+consistent read.
 
 The participant is locked before the registration on purpose. The privacy
 erasure locks the participant before the registrations of that participant,
@@ -54,24 +57,41 @@ The proof of the capacity hold
 A successful payment never authorizes a confirmation on its own. The
 capacity hold of a registration is proven from the durable evidence and
 never from the reservation rows alone: the expected reservation set is
-derived from the participation option selections of the registration and
-from the capacity mappings that existed when the registration was created,
-and the stored reservations must be exactly that set. Every part of every
-reservation is validated: its event and its occurrence, the event of its
-capacity unit, its option and its quantity, and the seats it holds.
+derived from the durable hold topology of the participation option
+selections of the registration, and the stored reservations must be
+exactly that set. Every part of every reservation is validated: its
+event and its occurrence, the event of its capacity unit, its option and
+its quantity, and the seats it holds.
 
-The durable schema does not keep the capacity topology of a registration.
-The absence of a reservation row and the absence of a current capacity
-mapping therefore never prove that a hold was a legacy hold: a released
-hold and a legacy hold are indistinguishable in the current schema. A
-capacity selection without a provable capacity mapping is therefore never
-finalized, and such a registration requires an operator until the durable
-evidence of the hold topology exists.
+The hold topology of a selection is written once, when the selection is
+written, and it is never changed. It is therefore the only proof of what
+the hold of a selection looked like when it was written. Its three states
+are the three states of the evidence:
 
-A capacity mapping that was changed after the checkout is refused as
-well: the durable reservation has to reproduce the mapping that existed
-when the registration was created, and a changed mapping cannot be told
-apart from a forged reservation.
+* a missing topology on a selection that reserves a seat is an unknown
+  historical topology. The hold cannot be proven, the finalization is
+  refused and the successful payment is preserved for an operator.
+* an empty topology on a selection that reserves a seat is a proven
+  legacy hold: the option of the selection was never mapped to a capacity
+  unit, and the canonical legacy counter owns its seats.
+* a non-empty topology is the exact set of capacity units that the option
+  reserved and of the seats that every unit holds per quantity.
+
+A selection that reserves no seat owns no topology, so a donation and a
+non-capacity selection never hold a seat. A cleared option of a selection
+that reserves a seat is never reinterpreted as a legacy selection.
+
+The current capacity mappings of an option are mutable and therefore
+never prove a historical topology. A mapping that was changed or removed
+after the checkout does not affect the hold of the registration, and a
+mapping that was added after the checkout does not become a part of it.
+The expected reservation set is never reconstructed from the current
+mappings and a missing topology is never backfilled.
+
+The canonical counters prove that every hold is counted exactly once and
+that a confirmation does not change the occupied capacity. A legacy hold
+and a mapped hold can live in the same registration, and the seats of
+both are counted by their own canonical counter only.
 
 The fail-closed rules
 ---------------------
@@ -697,7 +717,8 @@ class PaymentFinalizationService:
             )
 
         self._verify_attempt(attempt)
-        await self._verify_amount(session, attempt, registration)
+        selections = await self._load_selection_evidence(session, registration)
+        await self._verify_amount(attempt, selections)
         await self._verify_no_conflicting_operation(session, attempt)
 
         # The idempotent answer comes after the financial validation: an
@@ -722,7 +743,7 @@ class PaymentFinalizationService:
         self._verify_registration_state(registration)
         self._verify_participant(scope)
         self._verify_eligibility(scope, now=now)
-        await self._verify_capacity(session, scope)
+        await self._verify_capacity(session, scope, selections=selections)
 
         confirmed = registrations_service.confirm_registration(
             registration,
@@ -948,11 +969,47 @@ class PaymentFinalizationService:
                 reason=REASON_REGISTRATION_WINDOW,
             )
 
-    async def _verify_amount(
+    async def _load_selection_evidence(
         self,
         session: AsyncSession,
-        attempt: PaymentAttempt,
         registration: EventRegistration,
+    ) -> tuple[registrations_service.RegistrationSelectionEvidence, ...]:
+        """Load and lock the durable selection evidence of a registration.
+
+        The selections are locked and read again under their own lock, so
+        the price snapshot and the hold topology of the registration are
+        proven by one consistent read.
+
+        A malformed hold topology is refused: a hold that cannot be read
+        cannot be proven, and it is never reconstructed from the current
+        capacity mappings.
+        """
+        topology_failed = False
+        selections: tuple[
+            registrations_service.RegistrationSelectionEvidence, ...
+        ] = ()
+        try:
+            selections = await registrations_service.load_registration_selection_evidence(
+                session,
+                registration=registration,
+            )
+        except registrations_service.RegistrationCapacityTopologyError:
+            # The topology error is not bound to a name and the sanitized
+            # error is raised outside of this handler, so the topology
+            # error is not retained through the cause or the context of
+            # the raised error.
+            topology_failed = True
+        if topology_failed:
+            raise FinalizationStateError(
+                "the hold topology of a selection is malformed",
+                reason=REASON_HOLD_UNPROVABLE,
+            ) from None
+        return selections
+
+    async def _verify_amount(
+        self,
+        attempt: PaymentAttempt,
+        selections: tuple[registrations_service.RegistrationSelectionEvidence, ...],
     ) -> None:
         """Verify that the payment pays exactly the persisted price snapshot.
 
@@ -960,11 +1017,12 @@ class PaymentFinalizationService:
         the persisted snapshot of the registration is the only source of
         the amount, and the conversion to kopecks is an integer
         multiplication, so no floating point arithmetic can round it.
+
+        The snapshot is derived from the locked selection evidence of the
+        registration, so the amount and the capacity hold of the same
+        registration are proven by one consistent read.
         """
-        snapshot = await registrations_service.load_registration_price_snapshot(
-            session,
-            registration,
-        )
+        snapshot = registrations_service.registration_price_snapshot(selections)
         amount_kopecks = 0
         amount_failed = False
         try:
@@ -972,8 +1030,8 @@ class PaymentFinalizationService:
         except PaymentCheckoutError:
             # The checkout error is not bound to a name and the sanitized
             # error is raised outside of this handler, so the checkout
-            # error is not retained through the cause or the context of the
-            # raised error.
+            # error is not retained through the cause or the context of
+            # the raised error.
             amount_failed = True
         if amount_failed:
             raise FinalizationStateError(
@@ -1036,20 +1094,37 @@ class PaymentFinalizationService:
         self,
         session: AsyncSession,
         scope: registrations_service.RegistrationScope,
+        *,
+        selections: tuple[registrations_service.RegistrationSelectionEvidence, ...],
     ) -> None:
         """Verify the capacity hold of the registration.
 
         The hold is verified with the canonical capacity semantics. The
-        expected reservation set is derived from the durable evidence of
-        the registration and never from the reservation rows alone, and the
-        hold of a registration is never counted a second time.
+        expected reservation set is derived from the durable hold topology
+        of the persisted selections and from nothing else: the current
+        capacity mappings of an option are mutable, so they never prove
+        what a hold looked like when it was written. The stored
+        reservations must be exactly that set.
 
-        The durable schema does not keep the capacity topology of a
-        registration. A capacity selection without a provable capacity
-        mapping is therefore never finalized: the absence of a mapping
-        never proves that a hold was a legacy hold. A mapping that was
-        changed after the checkout is refused as well, because a changed
-        mapping cannot be told apart from a forged reservation.
+        The three states of the stored topology are the three states of
+        the evidence:
+
+        * a missing topology on a selection that reserves a seat is an
+          unknown historical topology. The hold cannot be proven and the
+          finalization is refused.
+        * an empty topology on a selection that reserves a seat is a
+          proven legacy hold: the option was never mapped to a capacity
+          unit and the canonical legacy counter owns its seats.
+        * a non-empty topology is the exact set of capacity units that
+          the option reserved and of the seats that every unit holds per
+          quantity.
+
+        A selection that reserves no seat owns no topology, so a donation
+        and a non-capacity selection never hold a seat.
+
+        The counters of the canonical capacity system prove that every
+        hold is counted exactly once and that a confirmation does not
+        change the occupied capacity.
         """
         registration = scope.registration
         event = scope.event
@@ -1057,10 +1132,6 @@ class PaymentFinalizationService:
         occurrence_id = occurrence.id if occurrence is not None else None
 
         evidence = await registrations_service.load_registration_capacity_evidence(
-            session,
-            registration=registration,
-        )
-        selections = await registrations_service.load_registration_selection_evidence(
             session,
             registration=registration,
         )
@@ -1074,9 +1145,17 @@ class PaymentFinalizationService:
                 reason=REASON_CAPACITY_CONFLICT,
             )
 
+        if not selections:
+            raise FinalizationStateError(
+                "the registration holds no participation option selection",
+                reason=REASON_HOLD_UNPROVABLE,
+            )
+
         # The seat count of every selection must be the canonical one of
         # the checkout: a selection reserves a seat per quantity when it
         # counts toward the capacity and it is not a donation.
+        total_seats = 0
+        capacity_selections = 0
         for selection in selections:
             expected_seats = (
                 selection.quantity
@@ -1088,63 +1167,82 @@ class PaymentFinalizationService:
                     "the seat count of a selection is not the canonical one",
                     reason=REASON_HOLD_INCONSISTENT,
                 )
+            total_seats += selection.seats_count
+            if selection.seats_count > 0:
+                capacity_selections += 1
 
-        capacity_selections: list[
-            registrations_service.RegistrationSelectionEvidence
-        ] = [item for item in selections if item.seats_count > 0]
-        if not capacity_selections:
+        # The seats of the selections are the seats of the registration.
+        if total_seats != registration.seats_count:
+            raise FinalizationStateError(
+                "the seats of the registration do not match its selections",
+                reason=REASON_HOLD_INCONSISTENT,
+            )
+
+        if capacity_selections == 0:
             raise FinalizationStateError(
                 "the registration holds no seat that a capacity unit can prove",
                 reason=REASON_HOLD_UNPROVABLE,
             )
 
-        selection_by_option: dict[
-            UUID,
-            registrations_service.RegistrationSelectionEvidence,
-        ] = {}
-        for selection in capacity_selections:
-            if selection.option_id is None:
+        # The expected reservation set comes from the durable hold
+        # topology of the selections. A missing topology is an unknown
+        # historical topology and is never reconstructed from the current
+        # capacity mappings.
+        expected: dict[tuple[UUID, UUID], tuple[int, int, int]] = {}
+        legacy_seats = 0
+        seen_option_ids: set[UUID] = set()
+        for selection in selections:
+            topology = selection.capacity_topology
+            if selection.seats_count <= 0:
+                # A selection that reserves no seat owns no topology.
+                if topology is not None:
+                    raise FinalizationStateError(
+                        "a selection without a seat owns a hold topology",
+                        reason=REASON_HOLD_INCONSISTENT,
+                    )
+                continue
+
+            # A selection that reserves a seat belongs to an option. A
+            # cleared option is never reinterpreted as a legacy
+            # selection.
+            option_id = selection.option_id
+            if option_id is None:
                 raise FinalizationStateError(
                     "a capacity selection of the registration has no option",
                     reason=REASON_HOLD_UNPROVABLE,
                 )
-            if selection.option_id in selection_by_option:
+            if option_id in seen_option_ids:
                 raise FinalizationStateError(
                     "the registration holds the same option twice",
                     reason=REASON_HOLD_INCONSISTENT,
                 )
-            selection_by_option[selection.option_id] = selection
+            seen_option_ids.add(option_id)
 
-        # The expected reservation set comes from the capacity mappings
-        # that existed when the registration was created. The creation
-        # timestamp of the registration is the clock of the database, so
-        # the comparison with the creation of a mapping is exact.
-        mappings = await registrations_service.load_option_capacity_mappings(
-            session,
-            option_ids=tuple(selection_by_option),
-            not_later_than=registration.created_at,
-        )
-        expected: dict[tuple[UUID, UUID], tuple[int, int]] = {}
-        for option_id, selection in selection_by_option.items():
-            unit_mappings = mappings.get(option_id, ())
-            if not unit_mappings:
+            if topology is None:
                 raise FinalizationStateError(
-                    "the capacity hold of the registration cannot be proven",
+                    "the hold topology of a selection is unknown",
                     reason=REASON_HOLD_UNPROVABLE,
                 )
-            for mapping in unit_mappings:
-                if mapping.event_id != event.id:
-                    raise FinalizationStateError(
-                        "a capacity mapping of the selection belongs to another event",
-                        reason=REASON_HOLD_INCONSISTENT,
-                    )
-                key = (option_id, mapping.capacity_unit_id)
+            if not topology:
+                # The option reserves seats but was never mapped to a
+                # capacity unit. The empty topology is the durable proof
+                # of that legacy hold, and the canonical legacy counter
+                # owns its seats.
+                legacy_seats += selection.seats_count
+                continue
+
+            for entry in topology:
+                key = (option_id, entry.capacity_unit_id)
                 if key in expected:
                     raise FinalizationStateError(
                         "a capacity unit is expected twice for the registration",
                         reason=REASON_HOLD_INCONSISTENT,
                     )
-                expected[key] = (selection.quantity, mapping.seats_per_quantity)
+                expected[key] = (
+                    selection.quantity,
+                    entry.seats_per_quantity,
+                    selection.quantity * entry.seats_per_quantity,
+                )
 
         # The stored reservations must be exactly the expected ones: a
         # missing reservation is a released hold and an unexpected
@@ -1173,23 +1271,25 @@ class PaymentFinalizationService:
             )
 
         # Every part of every reservation is validated on its own.
-        for (option_id, capacity_unit_id), reservation in actual.items():
-            expected_quantity, expected_seats_per_quantity = expected[
-                (option_id, capacity_unit_id)
-            ]
+        for key, (
+            expected_quantity,
+            expected_seats_per_quantity,
+            expected_seats_count,
+        ) in expected.items():
+            reservation = actual[key]
             if reservation.quantity != expected_quantity:
                 raise FinalizationStateError(
                     "a capacity reservation does not match its selection",
                     reason=REASON_HOLD_INCONSISTENT,
                 )
             if reservation.seats_per_quantity != expected_seats_per_quantity:
-                # The durable reservation has to reproduce the capacity
-                # mapping that existed when the registration was created.
-                # A mapping that was changed after the checkout cannot be
-                # told apart from a forged reservation, so the hold is
-                # refused instead of being trusted.
+                # The durable reservation has to reproduce the hold
+                # topology of its selection. A reservation that does not
+                # reproduce it cannot be told apart from a forged
+                # reservation, so the hold is refused instead of being
+                # trusted.
                 raise FinalizationStateError(
-                    "a capacity reservation does not match its capacity mapping",
+                    "a capacity reservation does not match its hold topology",
                     reason=REASON_HOLD_INCONSISTENT,
                 )
             if reservation.quantity < 1 or reservation.seats_per_quantity < 1:
@@ -1205,9 +1305,9 @@ class PaymentFinalizationService:
                     "the seats of a capacity reservation do not match its quantity",
                     reason=REASON_HOLD_INCONSISTENT,
                 )
-            if reservation.seats_count <= 0:
+            if reservation.seats_count != expected_seats_count:
                 raise FinalizationStateError(
-                    "a capacity reservation holds no seat",
+                    "the seats of a capacity reservation do not match its selection",
                     reason=REASON_HOLD_INCONSISTENT,
                 )
             if reservation.event_id != registration.event_id:
@@ -1220,13 +1320,15 @@ class PaymentFinalizationService:
                     "a capacity reservation belongs to another occurrence",
                     reason=REASON_HOLD_INCONSISTENT,
                 )
-            capacity_unit = await session.get(EventCapacityUnit, capacity_unit_id)
+            capacity_unit = await session.get(EventCapacityUnit, key[1])
             if capacity_unit is None or capacity_unit.event_id != event.id:
                 raise FinalizationStateError(
                     "a capacity unit of the registration belongs to another event",
                     reason=REASON_HOLD_INCONSISTENT,
                 )
 
+        # The canonical capacity counter owns the seats of the mapped
+        # holds. Every hold has to be counted exactly once by it.
         seats_by_unit: dict[UUID, int] = defaultdict(int)
         for reservation in evidence.reservations:
             seats_by_unit[reservation.capacity_unit_id] += reservation.seats_count
@@ -1259,6 +1361,34 @@ class PaymentFinalizationService:
             if limit is not None and taken > limit:
                 raise FinalizationStateError(
                     "the capacity limit of the capacity unit is violated",
+                    reason=REASON_CAPACITY_CONFLICT,
+                )
+
+        # The canonical legacy counter owns the seats of a legacy hold.
+        # The legacy seats of the registration are added to the seats of
+        # the other registrations only, exactly like the canonical writer
+        # adds them, so no seat is counted twice.
+        if legacy_seats > 0:
+            taken_legacy = await registrations_service.count_taken_legacy_seats(
+                session,
+                event_id=event.id,
+                occurrence_id=occurrence_id,
+            )
+            taken_legacy_without = await registrations_service.count_taken_legacy_seats(
+                session,
+                event_id=event.id,
+                occurrence_id=occurrence_id,
+                exclude_registration_id=registration.id,
+            )
+            if taken_legacy - taken_legacy_without != registration.seats_count:
+                raise FinalizationStateError(
+                    "the legacy hold is not counted by the legacy capacity system",
+                    reason=REASON_HOLD_INCONSISTENT,
+                )
+            limit = registrations_service.effective_capacity(event, occurrence)
+            if limit is not None and taken_legacy_without + legacy_seats > limit:
+                raise FinalizationStateError(
+                    "the capacity limit of the event is violated",
                     reason=REASON_CAPACITY_CONFLICT,
                 )
 
