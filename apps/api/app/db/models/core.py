@@ -1507,6 +1507,18 @@ class EventRegistrationOptionSelection(Base):
             "seats_count >= 0",
             name="event_registration_option_selections_seats_count_check",
         ),
+        CheckConstraint(
+            "capacity_topology_snapshot IS NULL OR ("
+            "jsonb_typeof(capacity_topology_snapshot) = 'array' AND NOT "
+            "jsonb_path_exists(capacity_topology_snapshot, '$[*] ? "
+            "(@.type() != \"object\" || !exists(@.capacity_unit_id) || "
+            "@.capacity_unit_id.type() != \"string\" || "
+            "!exists(@.seats_per_quantity) || "
+            "@.seats_per_quantity.type() != \"number\" || "
+            "@.seats_per_quantity <= 0)')"
+            ")",
+            name="event_registration_option_selections_topology_check",
+        ),
         Index(
             "event_registration_option_selections_registration_id_idx",
             "registration_id",
@@ -1561,6 +1573,18 @@ class EventRegistrationOptionSelection(Base):
         Boolean,
         nullable=False,
         server_default=text("false"),
+    )
+    #: The durable capacity topology of the selection. It holds the
+    #: capacity units that the option reserved and the seats that every
+    #: unit holds per quantity. An empty list proves a legacy hold, an
+    #: option that reserves seats but was never mapped to a capacity
+    #: unit. A null value means that the selection reserves no seat, so
+    #: no capacity unit applies to it. A row that was written before the
+    #: topology existed also has a null value and therefore never proves
+    #: a hold.
+    capacity_topology_snapshot: Mapped[list[Any] | None] = mapped_column(
+        JSONB(none_as_null=True),
+        nullable=True,
     )
     created_at: Mapped[datetime] = timestamptz_now()
 

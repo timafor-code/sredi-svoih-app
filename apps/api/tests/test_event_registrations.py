@@ -6,7 +6,8 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.core.tokens import create_access_token
 from app.db.models.core import (
@@ -307,6 +308,55 @@ class EventRegistrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second_snapshot.total_amount, 1400)
         self.assertEqual(second_snapshot.currency, "RUB")
         self.assertEqual(second_snapshot.seats_count, 2)
+
+    async def test_a_paid_selection_without_a_capacity_unit_proves_a_legacy_hold(
+        self,
+    ) -> None:
+        """The empty topology proves that the hold of the selection is a legacy hold."""
+        response = await self._register_paid(self.option_a_id, 1)
+        self.assertEqual(response.status_code, 200)
+        registration_id = UUID(response.json()["data"]["id"])
+
+        async with AsyncSessionLocal() as session:
+            selection = await session.scalar(
+                select(EventRegistrationOptionSelection).where(
+                    EventRegistrationOptionSelection.registration_id
+                    == registration_id
+                ),
+            )
+
+        assert selection is not None
+        self.assertEqual(selection.seats_count, 1)
+        self.assertEqual(selection.capacity_topology_snapshot, [])
+
+    async def test_a_malformed_topology_snapshot_is_refused(self) -> None:
+        """The database refuses a snapshot that cannot be read."""
+        response = await self._register_paid(self.option_a_id, 1)
+        self.assertEqual(response.status_code, 200)
+        registration_id = UUID(response.json()["data"]["id"])
+
+        malformed = (
+            [{"capacity_unit_id": "not-a-uuid", "seats_per_quantity": 0}],
+            [{"capacity_unit_id": 5, "seats_per_quantity": 1}],
+            [{"seats_per_quantity": 1}],
+            [{"capacity_unit_id": "x", "seats_per_quantity": "one"}],
+            [{"capacity_unit_id": "x"}],
+            ["not-an-object"],
+            {"capacity_unit_id": "x", "seats_per_quantity": 1},
+        )
+        for snapshot in malformed:
+            with self.subTest(snapshot=snapshot):
+                async with AsyncSessionLocal() as session:
+                    with self.assertRaises(IntegrityError):
+                        async with session.begin():
+                            await session.execute(
+                                update(EventRegistrationOptionSelection)
+                                .where(
+                                    EventRegistrationOptionSelection.registration_id
+                                    == registration_id
+                                )
+                                .values(capacity_topology_snapshot=snapshot),
+                            )
 
     async def test_me_registrations_returns_each_paid_registration(self) -> None:
         first = await self._register_paid(self.option_a_id, 1)

@@ -386,7 +386,10 @@ class PaymentAttemptLedgerTests(unittest.IsolatedAsyncioTestCase):
         revision = script.get_revision("20261230120000")
         self.assertIsNotNone(revision)
         self.assertEqual(revision.down_revision, "20261228120000")
-        self.assertEqual(script.get_current_head(), "20261230120000")
+        topology = script.get_revision("20261231180000")
+        self.assertIsNotNone(topology)
+        self.assertEqual(topology.down_revision, "20261230120000")
+        self.assertEqual(script.get_current_head(), "20261231180000")
 
     async def test_database_is_at_the_alembic_head(self) -> None:
         expected = ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
@@ -1842,17 +1845,23 @@ class PaymentAttemptLedgerDowngradeTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_downgrade_succeeds_while_the_ledger_is_empty(self) -> None:
         await self._clear_scratch_ledger()
         self.assertEqual(await self._scratch_ledger_rows(), 0)
+        # The newer revisions are left first, so the downgrade of the
+        # ledger revision is the one that is exercised.
+        self._run_alembic("downgrade", "20261230120000")
         result = self._run_alembic("downgrade", "-1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(await self._scratch_revision(), "20261228120000")
         result = self._run_alembic("upgrade", "head")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(await self._scratch_revision(), "20261230120000")
+        self.assertEqual(await self._scratch_revision(), "20261231180000")
 
     async def test_the_downgrade_is_refused_while_the_ledger_holds_a_record(self) -> None:
         await self._clear_scratch_ledger()
         await self._seed_scratch_ledger_row()
         self.assertEqual(await self._scratch_ledger_rows(), 1)
+        # The newer revisions are left first, so the downgrade of the
+        # ledger revision is the one that is refused.
+        self._run_alembic("downgrade", "20261230120000")
         result = self._run_alembic("downgrade", "-1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("the payment attempt ledger is not empty", result.stderr)
