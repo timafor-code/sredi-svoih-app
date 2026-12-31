@@ -5,6 +5,8 @@ from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+import re
+from typing import Final
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -764,7 +766,19 @@ async def _taken_capacity_unit_seats(
     event_id: UUID,
     occurrence_id: UUID | None,
     capacity_unit_id: UUID,
+    exclude_registration_id: UUID | None = None,
 ) -> int:
+    conditions = [
+        EventRegistrationCapacityReservation.event_id == event_id,
+        EventRegistrationCapacityReservation.capacity_unit_id == capacity_unit_id,
+        occurrence_match(
+            EventRegistrationCapacityReservation.occurrence_id,
+            occurrence_id,
+        ),
+        EventRegistration.status.in_(CAPACITY_REGISTRATION_STATUSES),
+    ]
+    if exclude_registration_id is not None:
+        conditions.append(EventRegistration.id != exclude_registration_id)
     taken = await session.scalar(
         select(
             func.coalesce(
@@ -777,15 +791,7 @@ async def _taken_capacity_unit_seats(
             EventRegistration.id
             == EventRegistrationCapacityReservation.registration_id,
         )
-        .where(
-            EventRegistrationCapacityReservation.event_id == event_id,
-            EventRegistrationCapacityReservation.capacity_unit_id == capacity_unit_id,
-            occurrence_match(
-                EventRegistrationCapacityReservation.occurrence_id,
-                occurrence_id,
-            ),
-            EventRegistration.status.in_(CAPACITY_REGISTRATION_STATUSES),
-        ),
+        .where(*conditions),
     )
     return int(taken or 0)
 
@@ -795,12 +801,18 @@ async def _taken_legacy_seats(
     *,
     event_id: UUID,
     occurrence_id: UUID | None,
+    exclude_registration_id: UUID | None = None,
 ) -> int:
+    conditions = [
+        EventRegistration.event_id == event_id,
+        occurrence_match(EventRegistration.occurrence_id, occurrence_id),
+        EventRegistration.status.in_(LEGACY_CAPACITY_STATUSES),
+    ]
+    if exclude_registration_id is not None:
+        conditions.append(EventRegistration.id != exclude_registration_id)
     taken = await session.scalar(
         select(func.coalesce(func.sum(EventRegistration.seats_count), 0)).where(
-            EventRegistration.event_id == event_id,
-            occurrence_match(EventRegistration.occurrence_id, occurrence_id),
-            EventRegistration.status.in_(LEGACY_CAPACITY_STATUSES),
+            *conditions,
         ),
     )
     return int(taken or 0)
@@ -1262,6 +1274,18 @@ async def register_user_for_event(
     return RegistrationWriteResult(registration=registration, created=True)
 
 
+def _price_snapshot_of(
+    selections: Sequence[RegistrationSelectionSnapshot],
+) -> RegistrationPriceSnapshot:
+    """Return the price snapshot of the given selection snapshots."""
+    stored = tuple(selections)
+    return RegistrationPriceSnapshot(
+        selections=stored,
+        amount_rubles=sum(selection.total_amount for selection in stored),
+        currency=stored[0].currency if stored else None,
+    )
+
+
 async def load_registration_price_snapshot(
     session: AsyncSession,
     registration: EventRegistration,
@@ -1280,22 +1304,444 @@ async def load_registration_price_snapshot(
             .order_by(EventRegistrationOptionSelection.id),
         ),
     )
-    selections = tuple(
+    return _price_snapshot_of(
+        tuple(
+            RegistrationSelectionSnapshot(
+                option_id=row.option_id,
+                quantity=row.quantity,
+                unit_price_amount=row.unit_price_amount,
+                total_amount=row.total_amount,
+                currency=row.currency,
+                is_donation=row.is_donation,
+            )
+            for row in rows
+        )
+    )
+
+
+class RegistrationScopeError(RuntimeError):
+    """A registration scope could not be locked.
+
+    The error never carries a database statement, a database parameter or
+    personal information. It is raised when the event, the occurrence or
+    the registration of a scope does not exist anymore.
+    """
+
+
+@dataclass(frozen=True)
+class RegistrationScope:
+    """The locked event, participant, occurrence and registration.
+
+    The scope carries the canonical lock order of the registration writers:
+    the event, then the participant, then the occurrence, then the
+    registration.
+    """
+
+    event: Event
+    participant: AppUser
+    occurrence: EventOccurrence | None
+    registration: EventRegistration
+
+
+@dataclass(frozen=True)
+class RegistrationCapacityReservationEvidence:
+    """The durable evidence of one capacity reservation row."""
+
+    event_id: UUID
+    occurrence_id: UUID | None
+    capacity_unit_id: UUID
+    option_id: UUID | None
+    quantity: int
+    seats_per_quantity: int
+    seats_count: int
+
+
+@dataclass(frozen=True)
+class RegistrationCapacityTopologyEntry:
+    """One capacity unit of the durable hold topology of a selection.
+
+    The entry names the capacity unit that the option reserved and the
+    seats that the unit holds per quantity. It is the durable evidence
+    of a mapped hold, because it was stored with the selection at the
+    moment the hold was written.
+    """
+
+    capacity_unit_id: UUID
+    seats_per_quantity: int
+
+
+@dataclass(frozen=True)
+class RegistrationCapacityEvidence:
+    """The durable capacity evidence of one registration.
+
+    Not every registration owns an explicit capacity reservation row: the
+    canonical legacy fallback counts the seats of the registration itself.
+    The evidence therefore carries the reservation rows and the seat count
+    of the registration.
+    """
+
+    reservations: tuple[RegistrationCapacityReservationEvidence, ...]
+    seats_count: int
+
+
+@dataclass(frozen=True)
+class RegistrationSelectionEvidence:
+    """The durable evidence of one participation option selection.
+
+    The evidence carries the persisted price of the selection and the
+    durable hold topology of the selection. The topology is the only
+    proof of the capacity hold of the selection: the current capacity
+    mappings of an option are mutable and therefore never prove what a
+    hold looked like when it was written.
+    """
+
+    option_id: UUID | None
+    quantity: int
+    seats_count: int
+    is_donation: bool
+    counts_toward_capacity: bool
+    unit_price_amount: int
+    total_amount: int
+    currency: str
+    #: The durable hold topology of the selection. A missing topology is
+    #: an unknown topology, an empty topology is a proven legacy hold and
+    #: a non-empty topology is a proven mapped hold.
+    capacity_topology: tuple[RegistrationCapacityTopologyEntry, ...] | None
+
+
+class RegistrationCapacityTopologyError(RuntimeError):
+    """The stored hold topology of a selection is malformed.
+
+    The error never carries the stored value, a database statement, a
+    database parameter or personal information. A malformed topology is
+    never repaired and never reconstructed from the current capacity
+    mappings: the hold that it describes cannot be proven.
+    """
+
+
+#: The canonical identifier format of a capacity unit.
+_CANONICAL_CAPACITY_UNIT_ID_PATTERN: Final = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+
+
+def parse_capacity_topology_snapshot(
+    value: object,
+) -> tuple[RegistrationCapacityTopologyEntry, ...] | None:
+    """Return the parsed hold topology of one selection.
+
+    The topology is the durable evidence of the capacity hold of the
+    selection. Its three states are:
+
+    * a missing topology - the selection owns no topology. The selection
+      reserves no seat, so no capacity unit applies to it, or the row was
+      written before the topology existed and therefore never proves a
+      hold.
+    * an empty topology - the selection reserves seats, but its option was
+      never mapped to a capacity unit. This is a proven legacy hold.
+    * a non-empty topology - the capacity units that the option reserved
+      and the seats that every unit holds per quantity.
+
+    A malformed topology is refused: a value that is not an array, an
+    entry that is not an object, an unexpected key, a missing key, an
+    identifier that is not a canonical UUID, a seat count that is not a
+    positive integer and a capacity unit that is stored twice are all
+    refused. The topology is never reconstructed from the current
+    capacity mappings.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise RegistrationCapacityTopologyError(
+            "the hold topology of a selection is not an array"
+        )
+
+    entries: list[RegistrationCapacityTopologyEntry] = []
+    seen_unit_ids: set[UUID] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise RegistrationCapacityTopologyError(
+                "the hold topology of a selection is not an array of objects"
+            )
+        if set(item) != {"capacity_unit_id", "seats_per_quantity"}:
+            raise RegistrationCapacityTopologyError(
+                "the hold topology of a selection has an unexpected shape"
+            )
+        unit_id = item["capacity_unit_id"]
+        if not isinstance(unit_id, str) or not _CANONICAL_CAPACITY_UNIT_ID_PATTERN.fullmatch(
+            unit_id
+        ):
+            raise RegistrationCapacityTopologyError(
+                "the capacity unit of the hold topology is not a canonical identifier"
+            )
+        seats_per_quantity = item["seats_per_quantity"]
+        if (
+            isinstance(seats_per_quantity, bool)
+            or not isinstance(seats_per_quantity, int)
+            or seats_per_quantity < 1
+        ):
+            raise RegistrationCapacityTopologyError(
+                "the seats of the hold topology are not a positive integer"
+            )
+        capacity_unit_id = UUID(unit_id)
+        if capacity_unit_id in seen_unit_ids:
+            raise RegistrationCapacityTopologyError(
+                "the capacity unit of the hold topology is stored twice"
+            )
+        seen_unit_ids.add(capacity_unit_id)
+        entries.append(
+            RegistrationCapacityTopologyEntry(
+                capacity_unit_id=capacity_unit_id,
+                seats_per_quantity=seats_per_quantity,
+            )
+        )
+    return tuple(entries)
+
+
+def registration_price_snapshot(
+    selections: Sequence[RegistrationSelectionEvidence],
+) -> RegistrationPriceSnapshot:
+    """Return the price snapshot of locked selection evidence.
+
+    The snapshot is derived from the locked evidence of the selections, so
+    the payable amount of a registration and the capacity hold of the
+    same registration are proven by the same read.
+    """
+    snapshot_selections = tuple(
         RegistrationSelectionSnapshot(
+            option_id=selection.option_id,
+            quantity=selection.quantity,
+            unit_price_amount=selection.unit_price_amount,
+            total_amount=selection.total_amount,
+            currency=selection.currency,
+            is_donation=selection.is_donation,
+        )
+        for selection in selections
+    )
+    return _price_snapshot_of(snapshot_selections)
+
+
+async def lock_registration_scope(
+    session: AsyncSession,
+    *,
+    registration_id: UUID,
+) -> RegistrationScope:
+    """Lock the event, the participant, the occurrence and the registration.
+
+    The lock order is the canonical order of the registration writers: the
+    event, then the participant, then the occurrence, then the
+    registration. The participant is locked before the registration,
+    because the privacy erasure locks the participant before the
+    registrations of that participant, so the two flows serialize instead
+    of contradicting each other.
+
+    The registration is read without a lock first to discover the scope of
+    the registration, and every row is re-read under its own lock, so the
+    authoritative values are the validated ones. The scope is revalidated
+    after the registration is locked: a registration whose scope changed
+    while it was locked is never confirmed.
+    """
+    discovered = await session.scalar(
+        select(EventRegistration).where(EventRegistration.id == registration_id),
+    )
+    if discovered is None:
+        raise RegistrationScopeError("the registration does not exist")
+
+    event = await session.scalar(
+        select(Event)
+        .where(Event.id == discovered.event_id)
+        .with_for_update()
+        .execution_options(populate_existing=True),
+    )
+    if event is None:
+        raise RegistrationScopeError("the event of the registration does not exist")
+
+    participant = await session.scalar(
+        select(AppUser)
+        .where(AppUser.id == discovered.user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True),
+    )
+    if participant is None:
+        raise RegistrationScopeError(
+            "the participant of the registration does not exist"
+        )
+
+    occurrence: EventOccurrence | None = None
+    if discovered.occurrence_id is not None:
+        occurrence = await session.scalar(
+            select(EventOccurrence)
+            .where(
+                EventOccurrence.id == discovered.occurrence_id,
+                EventOccurrence.event_id == event.id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True),
+        )
+        if occurrence is None:
+            raise RegistrationScopeError(
+                "the occurrence of the registration does not exist"
+            )
+
+    registration = await session.scalar(
+        select(EventRegistration)
+        .where(EventRegistration.id == registration_id)
+        .with_for_update()
+        .execution_options(populate_existing=True),
+    )
+    if registration is None:
+        raise RegistrationScopeError("the registration does not exist")
+
+    if (
+        registration.event_id != event.id
+        or registration.user_id != participant.id
+        or registration.occurrence_id
+        != (occurrence.id if occurrence is not None else None)
+    ):
+        raise RegistrationScopeError(
+            "the scope of the registration changed while it was locked"
+        )
+
+    return RegistrationScope(
+        event=event,
+        participant=participant,
+        occurrence=occurrence,
+        registration=registration,
+    )
+
+
+async def load_registration_capacity_evidence(
+    session: AsyncSession,
+    *,
+    registration: EventRegistration,
+) -> RegistrationCapacityEvidence:
+    """Load and lock the durable capacity evidence of one registration.
+
+    The reservation rows are locked, so a concurrent release of a hold
+    cannot pass the validation of a reader of the same hold.
+    """
+    rows = list(
+        await session.scalars(
+            select(EventRegistrationCapacityReservation)
+            .where(
+                EventRegistrationCapacityReservation.registration_id == registration.id,
+            )
+            .order_by(EventRegistrationCapacityReservation.id)
+            .with_for_update()
+            .execution_options(populate_existing=True),
+        ),
+    )
+    return RegistrationCapacityEvidence(
+        reservations=tuple(
+            RegistrationCapacityReservationEvidence(
+                event_id=row.event_id,
+                occurrence_id=row.occurrence_id,
+                capacity_unit_id=row.capacity_unit_id,
+                option_id=row.option_id,
+                quantity=row.quantity,
+                seats_per_quantity=row.seats_per_quantity,
+                seats_count=row.seats_count,
+            )
+            for row in rows
+        ),
+        seats_count=registration.seats_count,
+    )
+
+
+async def load_registration_selection_evidence(
+    session: AsyncSession,
+    *,
+    registration: EventRegistration,
+) -> tuple[RegistrationSelectionEvidence, ...]:
+    """Load and lock the durable participation option selections.
+
+    The selections are the original participation of a registration. They
+    are the trusted comparison for the capacity reservations of the same
+    registration.
+
+    The selections are locked and read again under their own lock, so the
+    price snapshot and the hold topology of the same registration are
+    proven by one consistent read. A concurrent release of a hold cannot
+    pass the validation of a reader of the same hold.
+
+    The stored hold topology of a selection is parsed strictly. A
+    malformed topology raises a topology error, because a hold that
+    cannot be read cannot be proven.
+    """
+    rows = list(
+        await session.scalars(
+            select(EventRegistrationOptionSelection)
+            .where(
+                EventRegistrationOptionSelection.registration_id == registration.id,
+            )
+            .order_by(EventRegistrationOptionSelection.id)
+            .with_for_update()
+            .execution_options(populate_existing=True),
+        ),
+    )
+    return tuple(
+        RegistrationSelectionEvidence(
             option_id=row.option_id,
             quantity=row.quantity,
+            seats_count=row.seats_count,
+            is_donation=row.is_donation,
+            counts_toward_capacity=row.counts_toward_capacity,
             unit_price_amount=row.unit_price_amount,
             total_amount=row.total_amount,
             currency=row.currency,
-            is_donation=row.is_donation,
+            capacity_topology=parse_capacity_topology_snapshot(
+                row.capacity_topology_snapshot,
+            ),
         )
         for row in rows
     )
-    return RegistrationPriceSnapshot(
-        selections=selections,
-        amount_rubles=sum(row.total_amount for row in selections),
-        currency=selections[0].currency if selections else None,
+
+
+async def count_taken_capacity_unit_seats(
+    session: AsyncSession,
+    *,
+    event_id: UUID,
+    occurrence_id: UUID | None,
+    capacity_unit_id: UUID,
+    exclude_registration_id: UUID | None = None,
+) -> int:
+    """Return the seats the canonical capacity system counts for one unit.
+
+    The optional exclusion removes one registration from the count, so a
+    caller can prove that a hold is counted exactly once.
+    """
+    return await _taken_capacity_unit_seats(
+        session,
+        event_id=event_id,
+        occurrence_id=occurrence_id,
+        capacity_unit_id=capacity_unit_id,
+        exclude_registration_id=exclude_registration_id,
     )
+
+
+async def count_taken_legacy_seats(
+    session: AsyncSession,
+    *,
+    event_id: UUID,
+    occurrence_id: UUID | None,
+    exclude_registration_id: UUID | None = None,
+) -> int:
+    """Return the seats the canonical legacy capacity fallback counts."""
+    return await _taken_legacy_seats(
+        session,
+        event_id=event_id,
+        occurrence_id=occurrence_id,
+        exclude_registration_id=exclude_registration_id,
+    )
+
+
+def effective_capacity(
+    event: Event,
+    occurrence: EventOccurrence | None,
+    capacity_unit: EventCapacityUnit | None = None,
+) -> int | None:
+    """Return the canonical capacity limit of an event, occurrence or unit."""
+    return _effective_capacity(event, occurrence, capacity_unit)
 
 
 async def cancel_future_free_registrations_for_erasure(
