@@ -780,6 +780,41 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
                     )
         return option_id
 
+    async def _create_capacity_unit(self, *, key: str) -> UUID:
+        """Add another capacity unit to the event of this test."""
+        unit_id = uuid4()
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventCapacityUnit(
+                        id=unit_id,
+                        event_id=self.event_id,
+                        key=key,
+                        title=f"Unit {key}",
+                        capacity=10,
+                    )
+                )
+        return unit_id
+
+    async def _map_option_to_capacity_unit(
+        self,
+        option_id: UUID,
+        capacity_unit_id: UUID,
+        seats_per_quantity: int,
+    ) -> None:
+        """Map a participation option to one more capacity unit."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventParticipationOptionCapacityUnit(
+                        id=uuid4(),
+                        event_id=self.event_id,
+                        option_id=option_id,
+                        capacity_unit_id=capacity_unit_id,
+                        seats_per_quantity=seats_per_quantity,
+                    )
+                )
+
     async def _create_event_with_mode(
         self,
         *,
@@ -1725,6 +1760,193 @@ class PaymentCheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(await self._reservations()), 1)
 
     # the payment required mode is enforced ----------------------------
+
+    async def test_the_checkout_records_the_capacity_topology_of_the_selection(
+        self,
+    ) -> None:
+        """The selection stores the capacity units that reserved its seats."""
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        await self._checkout(service)
+
+        selections = await self._selections()
+        self.assertEqual(len(selections), 1)
+        self.assertEqual(
+            selections[0].capacity_topology_snapshot,
+            [
+                {
+                    "capacity_unit_id": str(self.capacity_unit_id),
+                    "seats_per_quantity": 1,
+                }
+            ],
+        )
+        self.assertEqual(len(await self._reservations()), 1)
+
+    async def test_the_stored_topology_survives_a_changed_mapping(self) -> None:
+        """The snapshot is written once and never follows the mapping."""
+        option_id = await self._create_option(price_amount=1500)
+        provider = _StubProvider()
+        service = self._service(provider)
+        payload = RegisterEventRequest(
+            occurrence_id=self.occurrence_id,
+            seats_count=1,
+            option_selections=[{"option_id": option_id, "quantity": 1}],
+        )
+
+        await self._checkout(service, payload=payload)
+
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(EventParticipationOptionCapacityUnit).where(
+                        EventParticipationOptionCapacityUnit.option_id == option_id
+                    )
+                )
+
+        selections = await self._selections()
+        self.assertEqual(len(selections), 1)
+        self.assertEqual(
+            selections[0].capacity_topology_snapshot,
+            [
+                {
+                    "capacity_unit_id": str(self.capacity_unit_id),
+                    "seats_per_quantity": 1,
+                }
+            ],
+        )
+
+    async def test_a_donation_selection_has_no_capacity_topology(self) -> None:
+        """A selection that reserves no seat has no capacity topology."""
+        donation_id = await self._create_option(
+            price_amount=100,
+            option_type="donation",
+            is_donation=True,
+        )
+        provider = _StubProvider()
+        service = self._service(provider)
+        payload = RegisterEventRequest(
+            occurrence_id=self.occurrence_id,
+            seats_count=1,
+            option_selections=[
+                {"option_id": self.option_id, "quantity": 1},
+                {"option_id": donation_id, "quantity": 1},
+            ],
+        )
+
+        await self._checkout(service, payload=payload)
+
+        selections = await self._selections()
+        self.assertEqual(len(selections), 2)
+        topology_by_option = {
+            selection.option_id: selection.capacity_topology_snapshot
+            for selection in selections
+        }
+        self.assertEqual(
+            topology_by_option[self.option_id],
+            [
+                {
+                    "capacity_unit_id": str(self.capacity_unit_id),
+                    "seats_per_quantity": 1,
+                }
+            ],
+        )
+        self.assertIsNone(topology_by_option[donation_id])
+
+    async def test_a_selection_without_a_capacity_counting_option_has_no_topology(
+        self,
+    ) -> None:
+        """An option that reserves no seat stores a null topology."""
+        option_id = await self._create_option(
+            price_amount=100,
+            option_type="other",
+            counts_toward_capacity=False,
+        )
+        provider = _StubProvider()
+        service = self._service(provider)
+        payload = RegisterEventRequest(
+            occurrence_id=self.occurrence_id,
+            seats_count=1,
+            option_selections=[
+                {"option_id": self.option_id, "quantity": 1},
+                {"option_id": option_id, "quantity": 1},
+            ],
+        )
+
+        await self._checkout(service, payload=payload)
+
+        selections = await self._selections()
+        self.assertEqual(len(selections), 2)
+        topology_by_option = {
+            selection.option_id: selection.capacity_topology_snapshot
+            for selection in selections
+        }
+        self.assertIsNone(topology_by_option[option_id])
+        self.assertEqual(
+            topology_by_option[self.option_id],
+            [
+                {
+                    "capacity_unit_id": str(self.capacity_unit_id),
+                    "seats_per_quantity": 1,
+                }
+            ],
+        )
+
+    async def test_the_checkout_stores_a_mapped_unit_exactly_once(self) -> None:
+        """The stored topology names every mapped capacity unit once."""
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        await self._checkout(service)
+
+        selections = await self._selections()
+        self.assertEqual(len(selections), 1)
+        topology = selections[0].capacity_topology_snapshot
+        assert topology is not None
+        self.assertEqual(len(topology), 1)
+        self.assertEqual(
+            [entry["capacity_unit_id"] for entry in topology],
+            [str(self.capacity_unit_id)],
+        )
+        self.assertEqual(
+            [entry["seats_per_quantity"] for entry in topology],
+            [1],
+        )
+        reservations = await self._reservations()
+        self.assertEqual(len(reservations), 1)
+
+    async def test_the_checkout_stores_the_complete_multi_unit_topology(
+        self,
+    ) -> None:
+        """An option that is mapped to two units stores both of them."""
+        second_unit_id = await self._create_capacity_unit(key="second")
+        await self._map_option_to_capacity_unit(
+            self.option_id,
+            second_unit_id,
+            2,
+        )
+        provider = _StubProvider()
+        service = self._service(provider)
+
+        await self._checkout(service)
+
+        selections = await self._selections()
+        self.assertEqual(len(selections), 1)
+        topology = selections[0].capacity_topology_snapshot
+        assert topology is not None
+        self.assertEqual(len(topology), 2)
+        self.assertEqual(
+            {
+                entry["capacity_unit_id"]: entry["seats_per_quantity"]
+                for entry in topology
+            },
+            {
+                str(self.capacity_unit_id): 1,
+                str(second_unit_id): 2,
+            },
+        )
+        reservations = await self._reservations()
+        self.assertEqual(len(reservations), 2)
 
     async def test_a_free_event_is_refused_before_a_payment_is_created(self):
         await self._set_registration_mode("internal_free")

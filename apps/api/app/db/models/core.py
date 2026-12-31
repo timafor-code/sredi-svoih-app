@@ -1507,6 +1507,11 @@ class EventRegistrationOptionSelection(Base):
             "seats_count >= 0",
             name="event_registration_option_selections_seats_count_check",
         ),
+        CheckConstraint(
+            "capacity_topology_snapshot IS NULL OR (counts_toward_capacity "
+            "AND NOT is_donation AND seats_count > 0)",
+            name="event_registration_option_selections_topology_selection_check",
+        ),
         Index(
             "event_registration_option_selections_registration_id_idx",
             "registration_id",
@@ -1561,6 +1566,21 @@ class EventRegistrationOptionSelection(Base):
         Boolean,
         nullable=False,
         server_default=text("false"),
+    )
+    #: The durable capacity topology of the selection. It holds the
+    #: capacity units that the option reserved and the seats that every
+    #: unit holds per quantity. An empty list proves a legacy hold, an
+    #: option that reserves seats but was never mapped to a capacity
+    #: unit. A null value means that the selection reserves no seat, so
+    #: no capacity unit applies to it. A row that was written before the
+    #: topology existed also has a null value and therefore never proves
+    #: a hold. The shape of the topology is proven by the trigger of the
+    #: topology revision, because a function of the schema cannot take
+    #: an argument. The constraint of the row binds a topology to a
+    #: capacity counting, non-donation selection.
+    capacity_topology_snapshot: Mapped[list[Any] | None] = mapped_column(
+        JSONB(none_as_null=True),
+        nullable=True,
     )
     created_at: Mapped[datetime] = timestamptz_now()
 
