@@ -329,34 +329,295 @@ class EventRegistrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(selection.seats_count, 1)
         self.assertEqual(selection.capacity_topology_snapshot, [])
 
-    async def test_a_malformed_topology_snapshot_is_refused(self) -> None:
-        """The database refuses a snapshot that cannot be read."""
+    async def _insert_selection(self, registration_id: UUID, **values: Any) -> UUID:
+        """Insert one selection row of a registration of this test."""
+        selection_id = uuid4()
+        row: dict[str, Any] = {
+            "registration_id": registration_id,
+            "option_id": self.option_a_id,
+            "title_snapshot": "Option A",
+            "option_type_snapshot": "package",
+            "quantity": 1,
+            "unit_price_amount": 1000,
+            "total_amount": 1000,
+            "currency": "RUB",
+            "counts_toward_capacity": True,
+            "seats_count": 1,
+            "is_donation": False,
+            "capacity_topology_snapshot": None,
+        }
+        row.update(values)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(EventRegistrationOptionSelection(id=selection_id, **row))
+        return selection_id
+
+    async def _selection(self, selection_id: UUID) -> EventRegistrationOptionSelection:
+        async with AsyncSessionLocal() as session:
+            selection = await session.get(
+                EventRegistrationOptionSelection,
+                selection_id,
+            )
+        assert selection is not None
+        return selection
+
+    async def _paid_registration_id(self) -> UUID:
         response = await self._register_paid(self.option_a_id, 1)
         self.assertEqual(response.status_code, 200)
-        registration_id = UUID(response.json()["data"]["id"])
+        return UUID(response.json()["data"]["id"])
 
+    async def _update_selection(
+        self,
+        selection_id: UUID,
+        **values: Any,
+    ) -> None:
+        """Change one stored selection row."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    update(EventRegistrationOptionSelection)
+                    .where(EventRegistrationOptionSelection.id == selection_id)
+                    .values(**values)
+                )
+
+    async def test_a_malformed_topology_snapshot_is_refused_at_insert(
+        self,
+    ) -> None:
+        """The database refuses a snapshot that cannot be read.
+
+        The check of the shape is independent of the immutability
+        trigger, so a malformed snapshot is refused when it is written
+        and not only when it is changed.
+        """
+        registration_id = await self._paid_registration_id()
+        unit_id = str(uuid4())
         malformed = (
-            [{"capacity_unit_id": "not-a-uuid", "seats_per_quantity": 0}],
+            [{"capacity_unit_id": "not-a-uuid", "seats_per_quantity": 1}],
+            [{"capacity_unit_id": unit_id.upper(), "seats_per_quantity": 1}],
             [{"capacity_unit_id": 5, "seats_per_quantity": 1}],
             [{"seats_per_quantity": 1}],
-            [{"capacity_unit_id": "x", "seats_per_quantity": "one"}],
-            [{"capacity_unit_id": "x"}],
+            [{"capacity_unit_id": unit_id, "seats_per_quantity": "one"}],
+            [{"capacity_unit_id": unit_id, "seats_per_quantity": None}],
+            [{"capacity_unit_id": unit_id, "seats_per_quantity": True}],
+            [{"capacity_unit_id": unit_id}],
+            [
+                {
+                    "capacity_unit_id": unit_id,
+                    "seats_per_quantity": 1,
+                    "unexpected": 1,
+                },
+            ],
             ["not-an-object"],
-            {"capacity_unit_id": "x", "seats_per_quantity": 1},
+            {"capacity_unit_id": unit_id, "seats_per_quantity": 1},
         )
         for snapshot in malformed:
             with self.subTest(snapshot=snapshot):
-                async with AsyncSessionLocal() as session:
-                    with self.assertRaises(IntegrityError):
-                        async with session.begin():
-                            await session.execute(
-                                update(EventRegistrationOptionSelection)
-                                .where(
-                                    EventRegistrationOptionSelection.registration_id
-                                    == registration_id
-                                )
-                                .values(capacity_topology_snapshot=snapshot),
-                            )
+                with self.assertRaises(IntegrityError):
+                    await self._insert_selection(
+                        registration_id,
+                        capacity_topology_snapshot=snapshot,
+                    )
+
+    async def test_a_duplicate_capacity_unit_is_refused_at_insert(self) -> None:
+        """A capacity unit cannot be stored twice in one topology."""
+        registration_id = await self._paid_registration_id()
+        unit_id = str(uuid4())
+        duplicate = [
+            {"capacity_unit_id": unit_id, "seats_per_quantity": 1},
+            {"capacity_unit_id": unit_id, "seats_per_quantity": 2},
+        ]
+
+        with self.assertRaises(IntegrityError):
+            await self._insert_selection(
+                registration_id,
+                capacity_topology_snapshot=duplicate,
+            )
+
+    async def test_a_fractional_seat_quantity_is_refused_at_insert(self) -> None:
+        """The seats of a capacity unit are a strictly positive integer."""
+        registration_id = await self._paid_registration_id()
+        fractional = [
+            {"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1.5},
+        ]
+        whole_float = [
+            {"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1.0},
+        ]
+        zero = [
+            {"capacity_unit_id": str(uuid4()), "seats_per_quantity": 0},
+        ]
+
+        for snapshot in (fractional, whole_float, zero):
+            with self.subTest(snapshot=snapshot):
+                with self.assertRaises(IntegrityError):
+                    await self._insert_selection(
+                        registration_id,
+                        capacity_topology_snapshot=snapshot,
+                    )
+
+    async def test_a_topology_of_a_selection_without_a_seat_is_refused(
+        self,
+    ) -> None:
+        """A topology belongs to a capacity counting, non-donation selection."""
+        registration_id = await self._paid_registration_id()
+        topology = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1}]
+
+        refused = (
+            {"is_donation": True},
+            {"counts_toward_capacity": False},
+            {"seats_count": 0},
+        )
+        for values in refused:
+            with self.subTest(values=values):
+                with self.assertRaises(IntegrityError):
+                    await self._insert_selection(
+                        registration_id,
+                        capacity_topology_snapshot=topology,
+                        **values,
+                    )
+
+    async def test_the_stored_topology_cannot_be_changed(self) -> None:
+        """The stored topology is written once and never changed."""
+        registration_id = await self._paid_registration_id()
+        mapped = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1}]
+        another = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 2}]
+        mapped_id = await self._insert_selection(
+            registration_id,
+            capacity_topology_snapshot=mapped,
+        )
+        legacy_id = await self._insert_selection(
+            registration_id,
+            capacity_topology_snapshot=[],
+        )
+        null_id = await self._insert_selection(registration_id)
+
+        prohibited = (
+            (mapped_id, []),
+            (mapped_id, None),
+            (mapped_id, another),
+            (legacy_id, mapped),
+            (legacy_id, None),
+            (null_id, mapped),
+        )
+        for selection_id, snapshot in prohibited:
+            with self.subTest(selection_id=selection_id, snapshot=snapshot):
+                with self.assertRaises(IntegrityError) as context:
+                    await self._update_selection(
+                        selection_id,
+                        capacity_topology_snapshot=snapshot,
+                    )
+                self.assertIn("write-once", str(context.exception))
+
+    async def test_an_unchanged_and_an_unrelated_update_remain_possible(
+        self,
+    ) -> None:
+        """The protection of the evidence does not block a legitimate update."""
+        registration_id = await self._paid_registration_id()
+        mapped = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1}]
+        selection_id = await self._insert_selection(
+            registration_id,
+            capacity_topology_snapshot=mapped,
+        )
+
+        await self._update_selection(
+            selection_id,
+            capacity_topology_snapshot=mapped,
+        )
+        await self._update_selection(
+            selection_id,
+            title_snapshot="Option A renamed",
+        )
+
+        selection = await self._selection(selection_id)
+        self.assertEqual(selection.capacity_topology_snapshot, mapped)
+        self.assertEqual(selection.title_snapshot, "Option A renamed")
+
+    async def test_the_fields_that_interpret_the_evidence_are_frozen(
+        self,
+    ) -> None:
+        """The evidence cannot be reinterpreted by a later update."""
+        registration_id = await self._paid_registration_id()
+        other_registration_id = await self._paid_registration_id()
+        mapped = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1}]
+        selection_id = await self._insert_selection(
+            registration_id,
+            capacity_topology_snapshot=mapped,
+        )
+
+        frozen = (
+            {"registration_id": other_registration_id},
+            {"quantity": 2},
+            {"seats_count": 2},
+            {"counts_toward_capacity": False},
+            {"is_donation": True},
+        )
+        for values in frozen:
+            with self.subTest(values=values):
+                with self.assertRaises(IntegrityError) as context:
+                    await self._update_selection(selection_id, **values)
+                self.assertIn("immutable", str(context.exception))
+
+    async def test_the_deletion_of_the_option_keeps_the_evidence(self) -> None:
+        """The foreign key of the option clears it, the evidence survives."""
+        registration_id = await self._paid_registration_id()
+        option_id = uuid4()
+        mapped = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1}]
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventParticipationOption(
+                        id=option_id,
+                        event_id=self.paid_event_id,
+                        title="Disposable option",
+                        option_type="participation",
+                        allow_quantity=True,
+                        min_quantity=1,
+                        max_quantity=3,
+                    ),
+                )
+        selection_id = await self._insert_selection(
+            registration_id,
+            option_id=option_id,
+            capacity_topology_snapshot=mapped,
+        )
+
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(EventParticipationOption).where(
+                        EventParticipationOption.id == option_id,
+                    ),
+                )
+
+        selection = await self._selection(selection_id)
+        self.assertIsNone(selection.option_id)
+        self.assertEqual(selection.capacity_topology_snapshot, mapped)
+
+    async def test_the_deletion_of_the_registration_removes_the_evidence(
+        self,
+    ) -> None:
+        """The privacy path of a registration still removes its evidence."""
+        registration_id = await self._paid_registration_id()
+        mapped = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1}]
+        selection_id = await self._insert_selection(
+            registration_id,
+            capacity_topology_snapshot=mapped,
+        )
+
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(EventRegistration).where(
+                        EventRegistration.id == registration_id,
+                    ),
+                )
+
+        async with AsyncSessionLocal() as session:
+            remaining = await session.scalar(
+                select(EventRegistrationOptionSelection.id).where(
+                    EventRegistrationOptionSelection.id == selection_id,
+                ),
+            )
+        self.assertIsNone(remaining)
 
     async def test_me_registrations_returns_each_paid_registration(self) -> None:
         first = await self._register_paid(self.option_a_id, 1)

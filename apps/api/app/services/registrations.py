@@ -882,8 +882,14 @@ def _capacity_topology_snapshot(
     unit holds per quantity. An empty list proves a legacy hold, an
     option that reserves seats but was never mapped to a capacity unit.
     A selection that reserves no seat has no topology at all.
+
+    Only a capacity counting, non-donation selection can own a topology,
+    so a donation and a selection without a seat never carry one.
     """
+    option = selection.option
     if selection.seats_count <= 0:
+        return None
+    if not option.counts_toward_capacity or option.is_donation:
         return None
     return [
         {

@@ -1508,16 +1508,9 @@ class EventRegistrationOptionSelection(Base):
             name="event_registration_option_selections_seats_count_check",
         ),
         CheckConstraint(
-            "capacity_topology_snapshot IS NULL OR ("
-            "jsonb_typeof(capacity_topology_snapshot) = 'array' AND NOT "
-            "jsonb_path_exists(capacity_topology_snapshot, '$[*] ? "
-            "(@.type() != \"object\" || !exists(@.capacity_unit_id) || "
-            "@.capacity_unit_id.type() != \"string\" || "
-            "!exists(@.seats_per_quantity) || "
-            "@.seats_per_quantity.type() != \"number\" || "
-            "@.seats_per_quantity <= 0)')"
-            ")",
-            name="event_registration_option_selections_topology_check",
+            "capacity_topology_snapshot IS NULL OR (counts_toward_capacity "
+            "AND NOT is_donation AND seats_count > 0)",
+            name="event_registration_option_selections_topology_selection_check",
         ),
         Index(
             "event_registration_option_selections_registration_id_idx",
@@ -1581,7 +1574,10 @@ class EventRegistrationOptionSelection(Base):
     #: unit. A null value means that the selection reserves no seat, so
     #: no capacity unit applies to it. A row that was written before the
     #: topology existed also has a null value and therefore never proves
-    #: a hold.
+    #: a hold. The shape of the topology is proven by the trigger of the
+    #: topology revision, because a function of the schema cannot take
+    #: an argument. The constraint of the row binds a topology to a
+    #: capacity counting, non-donation selection.
     capacity_topology_snapshot: Mapped[list[Any] | None] = mapped_column(
         JSONB(none_as_null=True),
         nullable=True,
