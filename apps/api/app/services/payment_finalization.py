@@ -1,0 +1,1073 @@
+"""Isolated finalization of a registration after a verified successful payment.
+
+The service is a backend-only slice: it is not imported by the FastAPI
+application, it has no routes, no environment configuration, no webhook
+endpoint, no worker and no scheduler. It finalizes a registration from the
+durable payment ledger alone, so it also works when no notification was
+received after a payment was persisted as succeeded.
+
+The scope of the service
+-------------------------
+
+The durable payment ledger is the single source of financial truth. The
+service accepts the internal identifier of a payment attempt and never
+accepts a client supplied payment status, a notification body or a
+reconciliation result as proof of a successful payment. The service never
+initiates an external provider request: it only reads what the ledger
+already stores.
+
+The service is disabled by default. A disabled service refuses every request
+before it opens a database session. The runtime finalization stays disabled
+until the durable confirmation notification contract is implemented and
+approved.
+
+The lock order and the atomicity contract
+-----------------------------------------
+
+The canonical lock order of the registration writer is reused: the event,
+then the occurrence, then the registration. The payment attempt is locked
+after the registration and the capacity evidence after the attempt, so the
+ledger never runs ahead of the registration it pays for. Every row is
+re-read and validated under its own lock, so the authoritative values are
+the validated ones. No database transaction is ever held across an external
+request, because this service never performs an external request.
+
+The finalization of one registration is one transaction: the confirmation
+of the registration, its payment status and its update timestamp are
+committed together, or none of them is. A repeated finalization of an
+already finalized registration returns the already finalized disposition
+without changing its original confirmation timestamp, and two concurrent
+finalizations produce exactly one logical confirmation transition.
+
+The fail-closed rules
+---------------------
+
+A successful payment never authorizes a confirmation on its own. The
+payment attempt must be a durable successful payment of this
+configuration, and the registration must still be pending, payment
+required, backed by an intact capacity hold and owned by a participant that
+is neither erased nor blocked by a deletion request. A payment that cannot
+be finalized safely stays recorded as succeeded in the ledger and requires
+operator reconciliation: this service never restores a canceled
+registration, never creates a replacement registration or reservation,
+never releases capacity, never cancels or refunds a payment and never
+invents a business rule for a late payment.
+
+The future durable confirmation outbox
+--------------------------------------
+
+This service sends no email and keeps no in-memory send-once state. The
+durable confirmation outbox of a later, separately approved contract is
+inserted inside the same transaction as the confirmation of the
+registration: the outbox row is written directly after the confirmation
+call, next to the payment status update, before the transaction commits.
+The confirmation of a registration alone does not guarantee a durable or
+exactly-once email delivery; that guarantee belongs to the outbox.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import logging
+import re
+from typing import Final
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models.core import AppUser, EventCapacityUnit, EventRegistration
+from app.db.models.payments import (
+    CANCELED_PAYMENT_STATE,
+    LEDGER_CURRENCY,
+    PROVIDER_IDENTIFIER_PATTERN,
+    PaymentAttempt,
+    PaymentRefundOperation,
+)
+from app.services import registrations as registrations_service
+from app.services.authorization import ACTIVE_STATUS
+from app.services.events import OCCURRENCE_VISIBLE_STATUS, PUBLISHED_STATUS
+from app.services.payment_checkout import (
+    PaymentCheckoutError,
+    payable_kopecks_from_snapshot,
+)
+from app.services.yookassa import (
+    YOOKASSA_PROVIDER_NAME,
+    operation_id_for_idempotency_key,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DISPOSITION_ALREADY_FINALIZED",
+    "DISPOSITION_CONFLICT",
+    "DISPOSITION_FINALIZED",
+    "DISPOSITION_REJECTED",
+    "DISPOSITION_UNSAFE",
+    "FinalizationConflictError",
+    "FinalizationDisabledError",
+    "FinalizationPersistenceError",
+    "FinalizationStateError",
+    "MAX_FINALIZATION_BATCH_SIZE",
+    "PaymentFinalizationBatchResult",
+    "PaymentFinalizationError",
+    "PaymentFinalizationOutcome",
+    "PaymentFinalizationService",
+    "REASON_AMOUNT_MISMATCH",
+    "REASON_APPLIED",
+    "REASON_CAPACITY_CONFLICT",
+    "REASON_CONFLICTING_OPERATION",
+    "REASON_DUPLICATE",
+    "REASON_FOREIGN_SCOPE",
+    "REASON_HOLD_INCONSISTENT",
+    "REASON_IDENTITY_CONFLICT",
+    "REASON_LEGACY_PAYMENT_STATE",
+    "REASON_PAYMENT_MISSING",
+    "REASON_PERSISTENCE_FAILED",
+    "REASON_UNSAFE_REGISTRATION",
+    "REASON_UNSUBMITTED_OPERATION",
+    "REASON_UNSUPPORTED_STATE",
+]
+
+#: The explicit bound of one bounded finalization batch.
+MAX_FINALIZATION_BATCH_SIZE: Final = 100
+
+#: The durable state of a successful payment attempt.
+PAYMENT_SUCCEEDED_STATE: Final = "succeeded"
+
+#: The durable state of a registration that still waits for its payment.
+PENDING_REGISTRATION_STATUS: Final = "pending"
+
+#: The durable payment status of a registration that waits for its payment.
+PENDING_PAYMENT_STATUS: Final = "pending"
+
+#: The durable payment status of a registration whose payment succeeded.
+SUCCEEDED_PAYMENT_STATUS: Final = "succeeded"
+
+#: The disposition of a registration that this service confirmed.
+DISPOSITION_FINALIZED: Final = "finalized"
+
+#: The disposition of a registration that was already finalized.
+DISPOSITION_ALREADY_FINALIZED: Final = "already_finalized"
+
+#: The disposition of a payment that is not a usable proof of a success.
+DISPOSITION_REJECTED: Final = "rejected"
+
+#: The disposition of a successful payment whose registration is unsafe.
+DISPOSITION_UNSAFE: Final = "unsafe"
+
+#: The disposition of a payment that conflicts with another operation.
+DISPOSITION_CONFLICT: Final = "conflict"
+
+#: The reason of a finalization that changed the registration.
+REASON_APPLIED: Final = "applied"
+
+#: The reason of a finalization of an already finalized registration.
+REASON_DUPLICATE: Final = "duplicate"
+
+#: The reason of a payment attempt that does not exist.
+REASON_PAYMENT_MISSING: Final = "payment_missing"
+
+#: The reason of a payment attempt whose durable state is not a success.
+REASON_UNSUPPORTED_STATE: Final = "unsupported_state"
+
+#: The reason of a payment attempt of another provider, merchant or mode.
+REASON_FOREIGN_SCOPE: Final = "foreign_scope"
+
+#: The reason of a payment attempt with a conflicting identity.
+REASON_IDENTITY_CONFLICT: Final = "identity_conflict"
+
+#: The reason of a payment attempt whose amount or currency does not match.
+REASON_AMOUNT_MISMATCH: Final = "amount_mismatch"
+
+#: The reason of a payment attempt without valid submission evidence.
+REASON_UNSUBMITTED_OPERATION: Final = "unsubmitted_operation"
+
+#: The reason of a payment that conflicts with another payment operation.
+REASON_CONFLICTING_OPERATION: Final = "conflicting_operation"
+
+#: The reason of a registration that is not safe to finalize.
+REASON_UNSAFE_REGISTRATION: Final = "unsafe_registration"
+
+#: The reason of a capacity hold that cannot be proven from durable
+#: evidence.
+REASON_HOLD_INCONSISTENT: Final = "hold_inconsistent"
+
+#: The reason of a capacity hold that violates a capacity limit.
+REASON_CAPACITY_CONFLICT: Final = "capacity_conflict"
+
+#: The reason of a registration whose legacy payment state is preserved.
+REASON_LEGACY_PAYMENT_STATE: Final = "legacy_payment_state"
+
+#: The reason of a finalization whose write could not be persisted.
+REASON_PERSISTENCE_FAILED: Final = "persistence_failed"
+
+#: The provider payment identifier format of the ledger.
+_PROVIDER_PAYMENT_ID_PATTERN: Final = re.compile(PROVIDER_IDENTIFIER_PATTERN)
+
+#: The reasons that describe a registration that is not safe to finalize.
+_UNSAFE_REASONS: Final = frozenset(
+    {
+        REASON_UNSAFE_REGISTRATION,
+        REASON_HOLD_INCONSISTENT,
+        REASON_CAPACITY_CONFLICT,
+        REASON_LEGACY_PAYMENT_STATE,
+    }
+)
+
+
+class PaymentFinalizationError(Exception):
+    """Base class of every finalization failure.
+
+    A finalization failure never carries a credential, a database
+    statement, a database parameter, a raw provider body or personal
+    information.
+    """
+
+
+class FinalizationDisabledError(PaymentFinalizationError):
+    """The finalization is disabled.
+
+    The service is disabled by default. A disabled service refuses every
+    request before it opens a database session.
+    """
+
+
+class FinalizationStateError(PaymentFinalizationError):
+    """The durable state of the payment or of the registration is not usable.
+
+    The state error is never repaired automatically. A registration whose
+    state is not finalizable stays as it is and requires operator
+    reconciliation.
+    """
+
+    def __init__(self, message: str, *, reason: str = REASON_UNSUPPORTED_STATE) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class FinalizationConflictError(PaymentFinalizationError):
+    """Two payment operations contradict each other.
+
+    A conflict is never resolved automatically. It requires an operator.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = REASON_CONFLICTING_OPERATION,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class FinalizationPersistenceError(PaymentFinalizationError):
+    """The finalization could not be persisted.
+
+    The durable state of the registration and of the payment attempt stay
+    unchanged, so the registration remains eligible for a later safe
+    finalization.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentFinalizationOutcome:
+    """The outcome of one finalization step.
+
+    The outcome carries the disposition and the reason of the step. It
+    never carries personal information, an amount that is not the stored
+    one or a provider body.
+    """
+
+    disposition: str
+    reason: str
+    attempt_id: UUID
+    registration_id: UUID | None = None
+    registration_status: str | None = None
+    attempt_state: str | None = None
+    confirmed_at: datetime | None = None
+    requires_operator_reconciliation: bool = False
+    retryable: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentFinalizationBatchResult:
+    """The outcome of one bounded finalization batch.
+
+    The batch advances its cursor past every examined attempt, including
+    the ones that failed, so a record that keeps failing cannot
+    permanently starve the records behind it.
+    """
+
+    outcomes: tuple[PaymentFinalizationOutcome, ...]
+    next_cursor: UUID | None
+    has_more: bool
+
+    @property
+    def processed(self) -> int:
+        """The number of examined attempts."""
+        return len(self.outcomes)
+
+    @property
+    def finalized(self) -> int:
+        """The number of confirmed registrations."""
+        return sum(
+            1
+            for outcome in self.outcomes
+            if outcome.disposition == DISPOSITION_FINALIZED
+        )
+
+    @property
+    def failed(self) -> int:
+        """The number of attempts that were not finalized."""
+        return sum(
+            1
+            for outcome in self.outcomes
+            if outcome.disposition
+            in (
+                DISPOSITION_REJECTED,
+                DISPOSITION_UNSAFE,
+                DISPOSITION_CONFLICT,
+            )
+        )
+
+
+def _validate_merchant_id(value: object) -> str:
+    """Validate the merchant identity of the configuration."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("the merchant identity must be a non-empty string")
+    if value != value.strip():
+        raise ValueError("the merchant identity must not be padded")
+    return value
+
+
+def _validate_test_mode(value: object) -> bool:
+    """Validate the expected provider mode of the configuration."""
+    if not isinstance(value, bool):
+        raise ValueError("the expected test mode must be a boolean")
+    return value
+
+
+def _validate_provider_name(value: object) -> str:
+    """Validate the provider identity of the configuration."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("the provider identity must be a non-empty string")
+    if value != value.strip():
+        raise ValueError("the provider identity must not be padded")
+    return value
+
+
+def _validate_batch_limit(value: object) -> int:
+    """Validate the explicit bound of one finalization batch."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("the finalization batch limit must be an integer")
+    if value < 1 or value > MAX_FINALIZATION_BATCH_SIZE:
+        raise ValueError(
+            "the finalization batch limit must be between 1 and "
+            f"{MAX_FINALIZATION_BATCH_SIZE}"
+        )
+    return value
+
+
+class PaymentFinalizationService:
+    """Finalize registrations that a verified successful payment pays for.
+
+    The service reads the durable payment ledger, verifies the payment and
+    the capacity hold inside one transaction and confirms the registration
+    when both are intact. It never contacts the provider and it never sends
+    an email.
+    """
+
+    def __init__(
+        self,
+        *,
+        session_factory: Callable[[], AsyncSession],
+        merchant_id: str,
+        expected_test_mode: bool,
+        clock: Callable[[], datetime],
+        enabled: bool = False,
+        provider_name: str = YOOKASSA_PROVIDER_NAME,
+    ) -> None:
+        if not callable(session_factory):
+            raise ValueError("the session factory must be callable")
+        if not callable(clock):
+            raise ValueError("the clock must be callable")
+        if not isinstance(enabled, bool):
+            raise ValueError("the finalization enablement must be a boolean")
+        self._session_factory = session_factory
+        self._provider_name = _validate_provider_name(provider_name)
+        self._merchant_id = _validate_merchant_id(merchant_id)
+        self._expected_test_mode = _validate_test_mode(expected_test_mode)
+        self._clock = clock
+        self._enabled = enabled
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the runtime finalization is enabled."""
+        return self._enabled
+
+    def _now(self) -> datetime:
+        """Read the injected clock in UTC."""
+        value = self._clock()
+        if not isinstance(value, datetime):
+            raise FinalizationStateError("the clock must return a datetime")
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+    async def finalize_registration(
+        self,
+        *,
+        attempt_id: UUID,
+    ) -> PaymentFinalizationOutcome:
+        """Finalize the registration of one successful payment attempt.
+
+        The attempt identifier is the internal identifier of a durable
+        payment attempt. The service verifies that attempt and the
+        capacity hold of its registration inside one transaction and
+        confirms the registration when both are intact.
+
+        A registration that is already finalized returns the already
+        finalized disposition without changing its original confirmation
+        timestamp. Every other unusable state raises a typed error and
+        changes nothing.
+        """
+        if not self._enabled:
+            raise FinalizationDisabledError("payment finalization is disabled")
+        if not isinstance(attempt_id, UUID):
+            raise ValueError("the payment attempt identifier must be a UUID")
+        return await self._finalize_in_transaction(attempt_id, now=self._now())
+
+    async def finalize_pending_registrations(
+        self,
+        *,
+        limit: int,
+        cursor: UUID | None = None,
+    ) -> PaymentFinalizationBatchResult:
+        """Finalize a bounded page of registrations that await a finalization.
+
+        The batch is explicit, bounded and paginated deterministically by
+        the identifier of the payment attempt. Only durable successful
+        payments whose registration still requires a finalization are
+        examined, so the recovery works even when no notification was
+        received after the payment was persisted as succeeded.
+
+        The batch never submits a payment, never cancels one and never
+        repeats a provider request. A registration that is blocked or
+        inconsistent never fails the batch and never starves the
+        registrations behind it: the cursor advances past every examined
+        attempt.
+        """
+        if not self._enabled:
+            raise FinalizationDisabledError("payment finalization is disabled")
+        validated_limit = _validate_batch_limit(limit)
+        if cursor is not None and not isinstance(cursor, UUID):
+            raise ValueError("the finalization cursor must be a UUID")
+        now = self._now()
+
+        try:
+            page = await self._load_recovery_page(
+                limit=validated_limit,
+                cursor=cursor,
+            )
+        except SQLAlchemyError:
+            # The database exception is not bound to a name and the
+            # sanitized error is raised outside of this handler, so the
+            # database exception, its statement and its parameters are not
+            # retained through the cause or the context of the raised
+            # error.
+            logger.warning("the finalization recovery page could not be read")
+            raise FinalizationPersistenceError(
+                "the finalization recovery page could not be read"
+            ) from None
+
+        has_more = len(page) > validated_limit
+        examined = page[:validated_limit]
+        outcomes: list[PaymentFinalizationOutcome] = []
+        for attempt_id in examined:
+            outcomes.append(await self._finalize_one(attempt_id, now=now))
+        next_cursor = examined[-1] if examined else cursor
+        return PaymentFinalizationBatchResult(
+            outcomes=tuple(outcomes),
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
+
+    async def _finalize_one(
+        self,
+        attempt_id: UUID,
+        *,
+        now: datetime,
+    ) -> PaymentFinalizationOutcome:
+        """Finalize one attempt and isolate its failure from the batch."""
+        try:
+            return await self._finalize_in_transaction(attempt_id, now=now)
+        except FinalizationConflictError as error:
+            return PaymentFinalizationOutcome(
+                disposition=DISPOSITION_CONFLICT,
+                reason=error.reason,
+                attempt_id=attempt_id,
+                requires_operator_reconciliation=True,
+            )
+        except FinalizationStateError as error:
+            return PaymentFinalizationOutcome(
+                disposition=(
+                    DISPOSITION_UNSAFE
+                    if error.reason in _UNSAFE_REASONS
+                    else DISPOSITION_REJECTED
+                ),
+                reason=error.reason,
+                attempt_id=attempt_id,
+                requires_operator_reconciliation=True,
+            )
+        except FinalizationPersistenceError:
+            # A record that cannot be written must not fail the whole
+            # batch: the durable state stays unchanged and the record is
+            # finalized again later.
+            return PaymentFinalizationOutcome(
+                disposition=DISPOSITION_REJECTED,
+                reason=REASON_PERSISTENCE_FAILED,
+                attempt_id=attempt_id,
+                retryable=True,
+            )
+
+    async def _finalize_in_transaction(
+        self,
+        attempt_id: UUID,
+        *,
+        now: datetime,
+    ) -> PaymentFinalizationOutcome:
+        """Run one finalization inside a single transaction."""
+        try:
+            async with self._session_factory() as session:
+                async with session.begin():
+                    return await self._finalize_locked(
+                        session,
+                        attempt_id=attempt_id,
+                        now=now,
+                    )
+        except SQLAlchemyError:
+            # The database exception is not bound to a name and the
+            # sanitized error is raised outside of this handler, so the
+            # database exception, its statement and its parameters are not
+            # retained through the cause or the context of the raised
+            # error. The rolled back transaction leaves the registration
+            # eligible for a later safe finalization.
+            logger.warning("the registration finalization could not be persisted")
+        raise FinalizationPersistenceError(
+            "the registration finalization could not be persisted"
+        ) from None
+
+    async def _finalize_locked(
+        self,
+        session: AsyncSession,
+        *,
+        attempt_id: UUID,
+        now: datetime,
+    ) -> PaymentFinalizationOutcome:
+        """Finalize one registration under the canonical locks."""
+        discovered = await session.scalar(
+            select(PaymentAttempt).where(PaymentAttempt.id == attempt_id),
+        )
+        if discovered is None:
+            raise FinalizationStateError(
+                "the payment attempt does not exist",
+                reason=REASON_PAYMENT_MISSING,
+            )
+
+        try:
+            scope = await registrations_service.lock_registration_scope(
+                session,
+                registration_id=discovered.registration_id,
+            )
+        except registrations_service.RegistrationScopeError:
+            raise FinalizationStateError(
+                "the registration of the payment attempt does not exist",
+                reason=REASON_PAYMENT_MISSING,
+            ) from None
+
+        registration = scope.registration
+        attempt = await session.scalar(
+            select(PaymentAttempt)
+            .where(PaymentAttempt.id == attempt_id)
+            .with_for_update()
+            .execution_options(populate_existing=True),
+        )
+        if attempt is None:
+            raise FinalizationStateError(
+                "the payment attempt does not exist",
+                reason=REASON_PAYMENT_MISSING,
+            )
+        if attempt.registration_id != registration.id:
+            raise FinalizationStateError(
+                "the payment attempt does not pay for the registration",
+                reason=REASON_IDENTITY_CONFLICT,
+            )
+
+        self._verify_attempt(attempt)
+
+        # A registration that is already confirmed with a succeeded payment
+        # is never changed again: the answer is the minimal already
+        # finalized disposition and the original confirmation timestamp
+        # stays untouched.
+        if (
+            registration.status == "confirmed"
+            and registration.payment_status == SUCCEEDED_PAYMENT_STATUS
+        ):
+            return PaymentFinalizationOutcome(
+                disposition=DISPOSITION_ALREADY_FINALIZED,
+                reason=REASON_DUPLICATE,
+                attempt_id=attempt.id,
+                registration_id=registration.id,
+                registration_status=registration.status,
+                attempt_state=attempt.state,
+                confirmed_at=registration.confirmed_at,
+            )
+
+        self._verify_registration_state(registration)
+        await self._verify_participant(session, registration)
+        self._verify_eligibility(scope)
+        await self._verify_amount(session, attempt, registration)
+        await self._verify_no_conflicting_operation(session, attempt)
+        await self._verify_capacity(session, scope)
+
+        confirmed = registrations_service.confirm_registration(
+            registration,
+            now=now,
+        )
+        if not confirmed:
+            raise FinalizationStateError(
+                "the registration is not pending anymore",
+                reason=REASON_UNSAFE_REGISTRATION,
+            )
+        registration.payment_status = SUCCEEDED_PAYMENT_STATUS
+        registration.updated_at = now
+        # The provider payment identifier stays in the protected payment
+        # ledger. The client visible payment identifier of the registration
+        # is never filled with a provider payment identifier.
+        #
+        # The durable confirmation outbox of a later, separately approved
+        # contract is inserted here, inside this transaction: the outbox
+        # row is written next to the confirmation of the registration, so a
+        # confirmed registration and its notification are committed
+        # together. This service sends no email.
+        await session.flush()
+        return PaymentFinalizationOutcome(
+            disposition=DISPOSITION_FINALIZED,
+            reason=REASON_APPLIED,
+            attempt_id=attempt.id,
+            registration_id=registration.id,
+            registration_status=registration.status,
+            attempt_state=attempt.state,
+            confirmed_at=registration.confirmed_at,
+        )
+
+    def _verify_attempt(self, attempt: PaymentAttempt) -> None:
+        """Verify the durable evidence of one payment attempt.
+
+        The attempt must be a durable successful payment of this
+        configuration, with a valid provider payment identifier, with the
+        canonical operation identity and with valid submission evidence.
+        """
+        if attempt.state != PAYMENT_SUCCEEDED_STATE:
+            raise FinalizationStateError(
+                "the payment attempt is not a successful payment",
+                reason=REASON_UNSUPPORTED_STATE,
+            )
+        if attempt.provider != self._provider_name:
+            raise FinalizationStateError(
+                "the provider of the attempt does not match the configured provider",
+                reason=REASON_FOREIGN_SCOPE,
+            )
+        if attempt.merchant_id != self._merchant_id:
+            raise FinalizationStateError(
+                "the merchant identity of the attempt does not match the merchant",
+                reason=REASON_FOREIGN_SCOPE,
+            )
+        if attempt.is_test_mode != self._expected_test_mode:
+            raise FinalizationStateError(
+                "the provider mode of the attempt does not match the configured mode",
+                reason=REASON_FOREIGN_SCOPE,
+            )
+        provider_payment_id = attempt.provider_payment_id
+        if provider_payment_id is None or not _PROVIDER_PAYMENT_ID_PATTERN.fullmatch(
+            provider_payment_id
+        ):
+            raise FinalizationStateError(
+                "the attempt carries no valid provider payment identifier",
+                reason=REASON_IDENTITY_CONFLICT,
+            )
+        expected_operation_id = UUID(
+            operation_id_for_idempotency_key(attempt.idempotency_key)
+        )
+        if attempt.operation_id != expected_operation_id:
+            raise FinalizationStateError(
+                "the operation identity of the attempt does not match its idempotency key",
+                reason=REASON_IDENTITY_CONFLICT,
+            )
+        first_submitted_at = attempt.first_submitted_at
+        deadline = attempt.idempotency_deadline_at
+        if (
+            first_submitted_at is None
+            or deadline is None
+            or deadline <= first_submitted_at
+        ):
+            raise FinalizationStateError(
+                "the attempt carries no valid submission evidence",
+                reason=REASON_UNSUBMITTED_OPERATION,
+            )
+
+    def _verify_registration_state(self, registration: EventRegistration) -> None:
+        """Verify that the registration is still pending and payment required.
+
+        An inconsistent combination of a status and a payment status is
+        never repaired and never overwritten.
+        """
+        if registration.status != PENDING_REGISTRATION_STATUS:
+            raise FinalizationStateError(
+                "the registration is not pending anymore",
+                reason=REASON_UNSAFE_REGISTRATION,
+            )
+        if registration.payment_status == SUCCEEDED_PAYMENT_STATUS:
+            raise FinalizationStateError(
+                "the registration carries a succeeded payment without a confirmation",
+                reason=REASON_UNSAFE_REGISTRATION,
+            )
+        if registration.payment_status == "paid":
+            # A historical gatewayless payment is never overwritten.
+            raise FinalizationStateError(
+                "the registration carries a historical gatewayless payment",
+                reason=REASON_LEGACY_PAYMENT_STATE,
+            )
+        if registration.payment_status != PENDING_PAYMENT_STATUS:
+            raise FinalizationStateError(
+                "the registration does not require a payment anymore",
+                reason=REASON_UNSAFE_REGISTRATION,
+            )
+
+    async def _verify_participant(
+        self,
+        session: AsyncSession,
+        registration: EventRegistration,
+    ) -> None:
+        """Verify that the participant is neither erased nor deletion blocked.
+
+        The participant row is read and not locked: locking it after the
+        registration row would invert the canonical erasure order of the
+        user and the registration and would introduce a competing lock
+        order.
+        """
+        participant = await session.scalar(
+            select(AppUser).where(AppUser.id == registration.user_id),
+        )
+        if participant is None:
+            raise FinalizationStateError(
+                "the participant of the registration does not exist",
+                reason=REASON_UNSAFE_REGISTRATION,
+            )
+        if (
+            participant.status != ACTIVE_STATUS
+            or participant.deletion_requested_at is not None
+            or participant.erased_at is not None
+        ):
+            raise FinalizationStateError(
+                "the participant of the registration is erased or deletion blocked",
+                reason=REASON_UNSAFE_REGISTRATION,
+            )
+
+    def _verify_eligibility(self, scope: registrations_service.RegistrationScope) -> None:
+        """Verify that the event and the occurrence are still eligible.
+
+        The eligibility of an event and of an occurrence is the canonical
+        one of the registration writer: a published event and an active
+        occurrence. A changed eligibility is never repaired.
+        """
+        if scope.event.status != PUBLISHED_STATUS:
+            raise FinalizationStateError(
+                "the event of the registration is not eligible for a confirmation",
+                reason=REASON_UNSAFE_REGISTRATION,
+            )
+        if scope.event.registration_mode != registrations_service.PAID_REGISTRATION_MODE:
+            raise FinalizationStateError(
+                "the event of the registration does not require a payment",
+                reason=REASON_UNSAFE_REGISTRATION,
+            )
+        if (
+            scope.occurrence is not None
+            and scope.occurrence.status != OCCURRENCE_VISIBLE_STATUS
+        ):
+            raise FinalizationStateError(
+                "the occurrence of the registration is not eligible for a confirmation",
+                reason=REASON_UNSAFE_REGISTRATION,
+            )
+
+    async def _verify_amount(
+        self,
+        session: AsyncSession,
+        attempt: PaymentAttempt,
+        registration: EventRegistration,
+    ) -> None:
+        """Verify that the payment pays exactly the persisted price snapshot.
+
+        The amount is never recalculated with the current option prices:
+        the persisted snapshot of the registration is the only source of
+        the amount, and the conversion to kopecks is an integer
+        multiplication, so no floating point arithmetic can round it.
+        """
+        snapshot = await registrations_service.load_registration_price_snapshot(
+            session,
+            registration,
+        )
+        try:
+            amount_kopecks = payable_kopecks_from_snapshot(snapshot)
+        except PaymentCheckoutError:
+            raise FinalizationStateError(
+                "the persisted price snapshot of the registration is not payable",
+                reason=REASON_AMOUNT_MISMATCH,
+            ) from None
+        if attempt.amount_kopecks != amount_kopecks:
+            raise FinalizationStateError(
+                "the amount of the payment does not match the persisted price snapshot",
+                reason=REASON_AMOUNT_MISMATCH,
+            )
+        if (
+            attempt.currency != LEDGER_CURRENCY
+            or snapshot.currency != attempt.currency
+        ):
+            raise FinalizationStateError(
+                "the currency of the payment does not match the persisted price snapshot",
+                reason=REASON_AMOUNT_MISMATCH,
+            )
+
+    async def _verify_no_conflicting_operation(
+        self,
+        session: AsyncSession,
+        attempt: PaymentAttempt,
+    ) -> None:
+        """Verify that no conflicting payment or refund operation exists.
+
+        A refund operation of a successful payment, even one that never
+        reached the provider, makes the registration unsafe to finalize.
+        """
+        refund = await session.scalar(
+            select(PaymentRefundOperation.id)
+            .where(
+                PaymentRefundOperation.payment_attempt_id == attempt.id,
+                PaymentRefundOperation.state != CANCELED_PAYMENT_STATE,
+            )
+            .limit(1),
+        )
+        if refund is not None:
+            raise FinalizationConflictError(
+                "a refund operation of the payment makes the registration unsafe",
+                reason=REASON_CONFLICTING_OPERATION,
+            )
+        other = await session.scalar(
+            select(PaymentAttempt.id)
+            .where(
+                PaymentAttempt.registration_id == attempt.registration_id,
+                PaymentAttempt.id != attempt.id,
+                PaymentAttempt.state == PAYMENT_SUCCEEDED_STATE,
+            )
+            .limit(1),
+        )
+        if other is not None:
+            raise FinalizationConflictError(
+                "another successful payment pays for the same registration",
+                reason=REASON_CONFLICTING_OPERATION,
+            )
+
+    async def _verify_capacity(
+        self,
+        session: AsyncSession,
+        scope: registrations_service.RegistrationScope,
+    ) -> None:
+        """Verify the capacity hold of the registration.
+
+        The hold is verified with the canonical capacity semantics. The
+        hold of a registration is never counted a second time, and the
+        legacy fallback of a registration without a capacity reservation
+        row is inspected instead of being reconstructed.
+        """
+        registration = scope.registration
+        event = scope.event
+        occurrence = scope.occurrence
+        occurrence_id = occurrence.id if occurrence is not None else None
+
+        evidence = await registrations_service.load_registration_capacity_evidence(
+            session,
+            registration=registration,
+        )
+        selections = await registrations_service.load_registration_selection_evidence(
+            session,
+            registration=registration,
+        )
+
+        # A confirmation must not change the occupied capacity: the
+        # canonical capacity system counts a pending and a confirmed
+        # registration the same way.
+        if not _confirmation_is_capacity_neutral():
+            raise FinalizationStateError(
+                "the canonical capacity system does not count a confirmation neutrally",
+                reason=REASON_CAPACITY_CONFLICT,
+            )
+
+        capacity_selections = [item for item in selections if item.seats_count > 0]
+        selection_pairs = {
+            (item.option_id, item.quantity) for item in capacity_selections
+        }
+        reserved_pairs = {
+            (item.option_id, item.quantity) for item in evidence.reservations
+        }
+
+        # The original selections of the registration must explain the seats
+        # of the registration. A registration that holds seats without a
+        # selection that reserved them has a hold this service cannot
+        # establish.
+        if sum(item.seats_count for item in capacity_selections) != evidence.seats_count:
+            raise FinalizationStateError(
+                "the original selections of the registration do not explain its seats",
+                reason=REASON_HOLD_INCONSISTENT,
+            )
+
+        # Every capacity reservation must belong to an original selection of
+        # the registration. A reservation without such a selection is a
+        # mapping this service never guesses.
+        for reservation in evidence.reservations:
+            if reservation.option_id is None:
+                raise FinalizationStateError(
+                    "a capacity reservation of the registration has no option",
+                    reason=REASON_HOLD_INCONSISTENT,
+                )
+            if (reservation.option_id, reservation.quantity) not in selection_pairs:
+                raise FinalizationStateError(
+                    "a capacity reservation does not match the original selections",
+                    reason=REASON_HOLD_INCONSISTENT,
+                )
+
+        seats_by_unit: dict[UUID, int] = defaultdict(int)
+        for reservation in evidence.reservations:
+            seats_by_unit[reservation.capacity_unit_id] += reservation.seats_count
+
+        for capacity_unit_id in sorted(seats_by_unit):
+            capacity_unit = await session.get(EventCapacityUnit, capacity_unit_id)
+            if capacity_unit is None:
+                raise FinalizationStateError(
+                    "a capacity unit of the registration does not exist",
+                    reason=REASON_HOLD_INCONSISTENT,
+                )
+            taken = await registrations_service.count_taken_capacity_unit_seats(
+                session,
+                event_id=event.id,
+                occurrence_id=occurrence_id,
+                capacity_unit_id=capacity_unit_id,
+            )
+            taken_without = await registrations_service.count_taken_capacity_unit_seats(
+                session,
+                event_id=event.id,
+                occurrence_id=occurrence_id,
+                capacity_unit_id=capacity_unit_id,
+                exclude_registration_id=registration.id,
+            )
+            if taken - taken_without != seats_by_unit[capacity_unit_id]:
+                raise FinalizationStateError(
+                    "the capacity hold is not counted by the capacity system",
+                    reason=REASON_HOLD_INCONSISTENT,
+                )
+            limit = registrations_service.effective_capacity(
+                event,
+                occurrence,
+                capacity_unit,
+            )
+            if limit is not None and taken > limit:
+                raise FinalizationStateError(
+                    "the capacity limit of the capacity unit is violated",
+                    reason=REASON_CAPACITY_CONFLICT,
+                )
+
+        # The legacy fallback counts the seats of the registration itself.
+        # A registration that owns no capacity reservation row is counted
+        # that way, and the split is never reconstructed.
+        legacy_seats = sum(
+            item.seats_count
+            for item in capacity_selections
+            if (item.option_id, item.quantity) not in reserved_pairs
+        )
+        if legacy_seats <= 0:
+            return
+        taken_legacy = await registrations_service.count_taken_legacy_seats(
+            session,
+            event_id=event.id,
+            occurrence_id=occurrence_id,
+        )
+        taken_legacy_without = await registrations_service.count_taken_legacy_seats(
+            session,
+            event_id=event.id,
+            occurrence_id=occurrence_id,
+            exclude_registration_id=registration.id,
+        )
+        if taken_legacy - taken_legacy_without != evidence.seats_count:
+            raise FinalizationStateError(
+                "the legacy capacity hold is not counted by the capacity system",
+                reason=REASON_HOLD_INCONSISTENT,
+            )
+        limit = registrations_service.effective_capacity(event, occurrence)
+        if limit is not None and taken_legacy_without + legacy_seats > limit:
+            raise FinalizationStateError(
+                "the capacity limit of the event is violated",
+                reason=REASON_CAPACITY_CONFLICT,
+            )
+
+    async def _load_recovery_page(
+        self,
+        *,
+        limit: int,
+        cursor: UUID | None,
+    ) -> list[UUID]:
+        """Load one bounded page of attempts whose registration awaits a finalization."""
+        async with self._session_factory() as session:
+            query = (
+                select(PaymentAttempt.id)
+                .join(
+                    EventRegistration,
+                    EventRegistration.id == PaymentAttempt.registration_id,
+                )
+                .where(
+                    PaymentAttempt.provider == self._provider_name,
+                    PaymentAttempt.merchant_id == self._merchant_id,
+                    PaymentAttempt.is_test_mode == self._expected_test_mode,
+                    PaymentAttempt.state == PAYMENT_SUCCEEDED_STATE,
+                    PaymentAttempt.provider_payment_id.is_not(None),
+                    PaymentAttempt.first_submitted_at.is_not(None),
+                    PaymentAttempt.idempotency_deadline_at.is_not(None),
+                    EventRegistration.status == PENDING_REGISTRATION_STATUS,
+                    EventRegistration.payment_status == PENDING_PAYMENT_STATUS,
+                )
+                .order_by(PaymentAttempt.id)
+            )
+            if cursor is not None:
+                query = query.where(PaymentAttempt.id > cursor)
+            rows = list(await session.scalars(query.limit(limit + 1)))
+        return list(rows)
+
+
+def _confirmation_is_capacity_neutral() -> bool:
+    """Return whether a confirmation does not change the occupied capacity.
+
+    The canonical capacity system counts a registration by its status. A
+    confirmation must not change the occupied capacity of an event, so the
+    pending state and the confirmed state must be counted the same way.
+    """
+    return (
+        PENDING_REGISTRATION_STATUS
+        in registrations_service.CAPACITY_REGISTRATION_STATUSES
+        and "confirmed" in registrations_service.CAPACITY_REGISTRATION_STATUSES
+        and PENDING_REGISTRATION_STATUS
+        in registrations_service.LEGACY_CAPACITY_STATUSES
+        and "confirmed" in registrations_service.LEGACY_CAPACITY_STATUSES
+    )

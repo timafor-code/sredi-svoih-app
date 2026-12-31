@@ -744,7 +744,19 @@ async def _taken_capacity_unit_seats(
     event_id: UUID,
     occurrence_id: UUID | None,
     capacity_unit_id: UUID,
+    exclude_registration_id: UUID | None = None,
 ) -> int:
+    conditions = [
+        EventRegistrationCapacityReservation.event_id == event_id,
+        EventRegistrationCapacityReservation.capacity_unit_id == capacity_unit_id,
+        occurrence_match(
+            EventRegistrationCapacityReservation.occurrence_id,
+            occurrence_id,
+        ),
+        EventRegistration.status.in_(CAPACITY_REGISTRATION_STATUSES),
+    ]
+    if exclude_registration_id is not None:
+        conditions.append(EventRegistration.id != exclude_registration_id)
     taken = await session.scalar(
         select(
             func.coalesce(
@@ -757,15 +769,7 @@ async def _taken_capacity_unit_seats(
             EventRegistration.id
             == EventRegistrationCapacityReservation.registration_id,
         )
-        .where(
-            EventRegistrationCapacityReservation.event_id == event_id,
-            EventRegistrationCapacityReservation.capacity_unit_id == capacity_unit_id,
-            occurrence_match(
-                EventRegistrationCapacityReservation.occurrence_id,
-                occurrence_id,
-            ),
-            EventRegistration.status.in_(CAPACITY_REGISTRATION_STATUSES),
-        ),
+        .where(*conditions),
     )
     return int(taken or 0)
 
@@ -775,12 +779,18 @@ async def _taken_legacy_seats(
     *,
     event_id: UUID,
     occurrence_id: UUID | None,
+    exclude_registration_id: UUID | None = None,
 ) -> int:
+    conditions = [
+        EventRegistration.event_id == event_id,
+        occurrence_match(EventRegistration.occurrence_id, occurrence_id),
+        EventRegistration.status.in_(LEGACY_CAPACITY_STATUSES),
+    ]
+    if exclude_registration_id is not None:
+        conditions.append(EventRegistration.id != exclude_registration_id)
     taken = await session.scalar(
         select(func.coalesce(func.sum(EventRegistration.seats_count), 0)).where(
-            EventRegistration.event_id == event_id,
-            occurrence_match(EventRegistration.occurrence_id, occurrence_id),
-            EventRegistration.status.in_(LEGACY_CAPACITY_STATUSES),
+            *conditions,
         ),
     )
     return int(taken or 0)
@@ -1247,6 +1257,239 @@ async def load_registration_price_snapshot(
         amount_rubles=sum(row.total_amount for row in selections),
         currency=selections[0].currency if selections else None,
     )
+
+
+class RegistrationScopeError(RuntimeError):
+    """A registration scope could not be locked.
+
+    The error never carries a database statement, a database parameter or
+    personal information. It is raised when the event, the occurrence or
+    the registration of a scope does not exist anymore.
+    """
+
+
+@dataclass(frozen=True)
+class RegistrationScope:
+    """The locked event, occurrence and registration of one registration.
+
+    The scope carries the canonical lock order of the registration writer:
+    the event, then the occurrence, then the registration.
+    """
+
+    event: Event
+    occurrence: EventOccurrence | None
+    registration: EventRegistration
+
+
+@dataclass(frozen=True)
+class RegistrationCapacityReservationEvidence:
+    """The durable evidence of one capacity reservation row."""
+
+    capacity_unit_id: UUID
+    option_id: UUID | None
+    quantity: int
+    seats_per_quantity: int
+    seats_count: int
+
+
+@dataclass(frozen=True)
+class RegistrationCapacityEvidence:
+    """The durable capacity evidence of one registration.
+
+    Not every registration owns an explicit capacity reservation row: the
+    canonical legacy fallback counts the seats of the registration itself.
+    The evidence therefore carries the reservation rows and the seat count
+    of the registration.
+    """
+
+    reservations: tuple[RegistrationCapacityReservationEvidence, ...]
+    seats_count: int
+
+
+@dataclass(frozen=True)
+class RegistrationSelectionEvidence:
+    """The durable evidence of one participation option selection."""
+
+    option_id: UUID | None
+    quantity: int
+    seats_count: int
+    is_donation: bool
+    counts_toward_capacity: bool
+
+
+async def lock_registration_scope(
+    session: AsyncSession,
+    *,
+    registration_id: UUID,
+) -> RegistrationScope:
+    """Lock the event, the occurrence and the registration of one scope.
+
+    The lock order is the canonical one of the registration writer: the
+    event, then the occurrence, then the registration. The registration is
+    read without a lock first to discover the event and the occurrence of
+    the scope, and every row is re-read under its own lock, so the
+    authoritative values are the validated ones.
+    """
+    discovered = await session.scalar(
+        select(EventRegistration).where(EventRegistration.id == registration_id),
+    )
+    if discovered is None:
+        raise RegistrationScopeError("the registration does not exist")
+
+    event = await session.scalar(
+        select(Event)
+        .where(Event.id == discovered.event_id)
+        .with_for_update()
+        .execution_options(populate_existing=True),
+    )
+    if event is None:
+        raise RegistrationScopeError("the event of the registration does not exist")
+
+    occurrence: EventOccurrence | None = None
+    if discovered.occurrence_id is not None:
+        occurrence = await session.scalar(
+            select(EventOccurrence)
+            .where(
+                EventOccurrence.id == discovered.occurrence_id,
+                EventOccurrence.event_id == event.id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True),
+        )
+        if occurrence is None:
+            raise RegistrationScopeError(
+                "the occurrence of the registration does not exist"
+            )
+
+    registration = await session.scalar(
+        select(EventRegistration)
+        .where(EventRegistration.id == registration_id)
+        .with_for_update()
+        .execution_options(populate_existing=True),
+    )
+    if registration is None:
+        raise RegistrationScopeError("the registration does not exist")
+
+    return RegistrationScope(
+        event=event,
+        occurrence=occurrence,
+        registration=registration,
+    )
+
+
+async def load_registration_capacity_evidence(
+    session: AsyncSession,
+    *,
+    registration: EventRegistration,
+) -> RegistrationCapacityEvidence:
+    """Load and lock the durable capacity evidence of one registration.
+
+    The reservation rows are locked, so a concurrent release of a hold
+    cannot pass the validation of a reader of the same hold.
+    """
+    rows = list(
+        await session.scalars(
+            select(EventRegistrationCapacityReservation)
+            .where(
+                EventRegistrationCapacityReservation.registration_id == registration.id,
+            )
+            .order_by(EventRegistrationCapacityReservation.id)
+            .with_for_update()
+            .execution_options(populate_existing=True),
+        ),
+    )
+    return RegistrationCapacityEvidence(
+        reservations=tuple(
+            RegistrationCapacityReservationEvidence(
+                capacity_unit_id=row.capacity_unit_id,
+                option_id=row.option_id,
+                quantity=row.quantity,
+                seats_per_quantity=row.seats_per_quantity,
+                seats_count=row.seats_count,
+            )
+            for row in rows
+        ),
+        seats_count=registration.seats_count,
+    )
+
+
+async def load_registration_selection_evidence(
+    session: AsyncSession,
+    *,
+    registration: EventRegistration,
+) -> tuple[RegistrationSelectionEvidence, ...]:
+    """Load the durable participation option selections of one registration.
+
+    The selections are the original participation of a registration. They
+    are the trusted comparison for the capacity reservations of the same
+    registration.
+    """
+    rows = list(
+        await session.scalars(
+            select(EventRegistrationOptionSelection)
+            .where(
+                EventRegistrationOptionSelection.registration_id == registration.id,
+            )
+            .order_by(EventRegistrationOptionSelection.id),
+        ),
+    )
+    return tuple(
+        RegistrationSelectionEvidence(
+            option_id=row.option_id,
+            quantity=row.quantity,
+            seats_count=row.seats_count,
+            is_donation=row.is_donation,
+            counts_toward_capacity=row.counts_toward_capacity,
+        )
+        for row in rows
+    )
+
+
+async def count_taken_capacity_unit_seats(
+    session: AsyncSession,
+    *,
+    event_id: UUID,
+    occurrence_id: UUID | None,
+    capacity_unit_id: UUID,
+    exclude_registration_id: UUID | None = None,
+) -> int:
+    """Return the seats the canonical capacity system counts for one unit.
+
+    The optional exclusion removes one registration from the count, so a
+    caller can prove that a hold is counted exactly once.
+    """
+    return await _taken_capacity_unit_seats(
+        session,
+        event_id=event_id,
+        occurrence_id=occurrence_id,
+        capacity_unit_id=capacity_unit_id,
+        exclude_registration_id=exclude_registration_id,
+    )
+
+
+async def count_taken_legacy_seats(
+    session: AsyncSession,
+    *,
+    event_id: UUID,
+    occurrence_id: UUID | None,
+    exclude_registration_id: UUID | None = None,
+) -> int:
+    """Return the seats the canonical legacy capacity fallback counts."""
+    return await _taken_legacy_seats(
+        session,
+        event_id=event_id,
+        occurrence_id=occurrence_id,
+        exclude_registration_id=exclude_registration_id,
+    )
+
+
+def effective_capacity(
+    event: Event,
+    occurrence: EventOccurrence | None,
+    capacity_unit: EventCapacityUnit | None = None,
+) -> int | None:
+    """Return the canonical capacity limit of an event, occurrence or unit."""
+    return _effective_capacity(event, occurrence, capacity_unit)
 
 
 async def cancel_future_free_registrations_for_erasure(
