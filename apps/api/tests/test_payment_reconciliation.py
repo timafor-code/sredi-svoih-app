@@ -24,7 +24,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import delete, func, select, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.db.models.core import (
     AppUser,
@@ -68,6 +68,7 @@ from app.services.payment_reconciliation import (
     REASON_VERIFICATION_FAILED,
     SUPPORTED_NOTIFICATION_EVENTS,
     NotificationParseError,
+    PaymentNotification,
     PaymentReconciliationService,
     ReconciliationConfigurationError,
     ReconciliationConflictError,
@@ -297,6 +298,199 @@ class _FailingSessionFactory:
 
     def __call__(self) -> _FailingSession:
         return _FailingSession(self._factory(), fail=self._fail)
+
+
+class _FailingReadSession:
+    """A session whose reads fail.
+
+    The failure carries a statement and a parameter marker, so a sanitized
+    reconciliation error must retain neither of them.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def __aenter__(self) -> "_FailingReadSession":
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *args: Any) -> Any:
+        return await self._inner.__aexit__(*args)
+
+    def scalar(self, *args: Any, **kwargs: Any) -> Any:
+        raise SQLAlchemyError(
+            "the payment attempt could not be read: "
+            "SELECT payment_attempts.id FROM payment_attempts "
+            "WHERE payment_attempts.id = :id "
+            f"parameters {{'id': '{_DB_FAILURE_MARKER}'}}"
+        )
+
+    def scalars(self, *args: Any, **kwargs: Any) -> Any:
+        raise SQLAlchemyError(
+            "the payment attempts could not be read: "
+            "SELECT payment_attempts.id FROM payment_attempts "
+            f"parameters {{'id': '{_DB_FAILURE_MARKER}'}}"
+        )
+
+
+class _FailingReadSessionFactory:
+    """A session factory whose reads always fail."""
+
+    def __init__(self, factory: Any) -> None:
+        self._factory = factory
+
+    def __call__(self) -> _FailingReadSession:
+        return _FailingReadSession(self._factory())
+
+
+class _NullTransaction:
+    """A transaction scope that does nothing."""
+
+    async def __aenter__(self) -> "_NullTransaction":
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool:
+        return False
+
+
+class _FakeLedgerSession:
+    """A session that returns one synthetic attempt row.
+
+    The session records every write, so a test can prove that a refused
+    transition changed nothing.
+    """
+
+    def __init__(self, row: PaymentAttempt) -> None:
+        self._row = row
+        self.writes: list[Any] = []
+
+    async def __aenter__(self) -> "_FakeLedgerSession":
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool:
+        return False
+
+    def begin(self) -> _NullTransaction:
+        return _NullTransaction()
+
+    async def scalar(self, *args: Any, **kwargs: Any) -> PaymentAttempt:
+        return self._row
+
+    def add(self, item: Any) -> None:
+        self.writes.append(item)
+
+
+class _DoctoredLedgerFactory:
+    """A session factory whose locked read loses the submission evidence.
+
+    The database itself makes the first submission timestamp immutable, so
+    the evidence of a stored attempt cannot be removed from its row. The
+    factory therefore returns the real session for the first read and a
+    synthetic row without the evidence for the locked read.
+    """
+
+    def __init__(self, factory: Any, row: PaymentAttempt) -> None:
+        self._factory = factory
+        self._row = row
+        self._sessions = 0
+        self.fake_sessions: list[_FakeLedgerSession] = []
+
+    def __call__(self) -> Any:
+        self._sessions += 1
+        if self._sessions == 1:
+            return self._factory()
+        fake = _FakeLedgerSession(self._row)
+        self.fake_sessions.append(fake)
+        return fake
+
+
+class _CoordinatedProvider:
+    """A provider double whose two status requests are coordinated.
+
+    Both requests are in flight at the same time: they meet at a barrier.
+    The first request returns its status right away, the second one waits
+    until the first reconciliation has finished, so the second request
+    always returns after the first reconciliation persisted its result. The
+    test therefore reproduces a stale response deterministically, without a
+    timing dependent sleep.
+    """
+
+    def __init__(
+        self,
+        *,
+        first_status: YooKassaPaymentStatus,
+        second_status: YooKassaPaymentStatus,
+        operation_id: str,
+        payment_id: str = _PROVIDER_PAYMENT_ID,
+        amount_kopecks: int = _AMOUNT_KOPECKS,
+    ) -> None:
+        self._first_status = first_status
+        self._second_status = second_status
+        self._operation_id = operation_id
+        self._payment_id = payment_id
+        self._amount_kopecks = amount_kopecks
+        self._barrier = asyncio.Barrier(2)
+        self.first_call_started = asyncio.Event()
+        self.first_reconciliation_finished = asyncio.Event()
+        self.calls: list[dict[str, Any]] = []
+
+    @property
+    def provider_name(self) -> str:
+        return YOOKASSA_PROVIDER_NAME
+
+    @property
+    def merchant_identity(self) -> str:
+        return _MERCHANT_ID
+
+    @property
+    def expected_test_mode(self) -> bool:
+        return True
+
+    async def get_payment(
+        self,
+        payment_id: str,
+        *,
+        expected_amount_kopecks: int | None = None,
+        expected_operation_id: str | None = None,
+    ) -> YooKassaPayment:
+        index = len(self.calls)
+        self.calls.append({"payment_id": payment_id})
+        if index == 0:
+            self.first_call_started.set()
+        await asyncio.wait_for(self._barrier.wait(), timeout=15)
+        if index == 0:
+            status = self._first_status
+        else:
+            await asyncio.wait_for(
+                self.first_reconciliation_finished.wait(), timeout=15
+            )
+            status = self._second_status
+        if (
+            expected_amount_kopecks is not None
+            and self._amount_kopecks != expected_amount_kopecks
+        ):
+            raise YooKassaProtocolError(
+                "YooKassa response contained an unexpected amount"
+            )
+        if (
+            expected_operation_id is not None
+            and self._operation_id != expected_operation_id
+        ):
+            raise YooKassaProtocolError(
+                "YooKassa response contained an unexpected operation id"
+            )
+        return YooKassaPayment(
+            payment_id=self._payment_id,
+            status=status,
+            amount_kopecks=self._amount_kopecks,
+            currency=LEDGER_CURRENCY,
+            operation_id=self._operation_id,
+            confirmation_url=None,
+            test_mode=True,
+        )
 
 
 def _exception_chain(error: BaseException) -> list[BaseException]:
@@ -1552,3 +1746,374 @@ class PaymentReconciliationTests(unittest.IsolatedAsyncioTestCase):
         registration = await self._registration()
         self.assertEqual(registration.status, "pending")
         self.assertEqual(await self._reservation_count(), 1)
+
+    # ------------------------------------------------------------------
+    # 10. The submission evidence
+    # ------------------------------------------------------------------
+
+    async def test_a_created_attempt_is_never_reconciled(self) -> None:
+        attempt = await self._insert_attempt(
+            state="created",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+            first_submitted_at=None,
+            idempotency_deadline_at=None,
+        )
+        provider = _StubProvider(operation_id=str(attempt.operation_id))
+        service = self._service(provider)
+        outcome = await service.reconcile_notification(self._notification())
+        self.assertEqual(outcome.disposition, DISPOSITION_REJECTED)
+        self.assertEqual(outcome.reason, REASON_UNSUBMITTED_OPERATION)
+        self.assertEqual(provider.calls, [])
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.state, "created")
+        self.assertEqual(refreshed.provider_payment_id, _PROVIDER_PAYMENT_ID)
+
+    async def test_an_unsubmitted_canceled_attempt_is_never_reconciled(self) -> None:
+        attempt = await self._insert_attempt(
+            state="canceled",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+            first_submitted_at=None,
+            idempotency_deadline_at=None,
+        )
+        provider = _StubProvider(operation_id=str(attempt.operation_id))
+        service = self._service(provider)
+        outcome = await service.reconcile_notification(self._notification())
+        self.assertEqual(outcome.disposition, DISPOSITION_REJECTED)
+        self.assertEqual(outcome.reason, REASON_UNSUBMITTED_OPERATION)
+        self.assertEqual(provider.calls, [])
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.state, "canceled")
+
+    async def test_an_explicit_reconciliation_refuses_an_unsubmitted_attempt(
+        self,
+    ) -> None:
+        attempt = await self._insert_attempt(
+            state="created",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+            first_submitted_at=None,
+            idempotency_deadline_at=None,
+        )
+        provider = _StubProvider(operation_id=str(attempt.operation_id))
+        service = self._service(provider)
+        with self.assertRaises(ReconciliationStateError) as caught:
+            await service.reconcile_attempt(attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_UNSUBMITTED_OPERATION)
+        self.assertEqual(provider.calls, [])
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.state, "created")
+
+    async def test_the_batch_excludes_attempts_without_submission_evidence(
+        self,
+    ) -> None:
+        attempt = await self._insert_attempt(
+            state="canceled",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+            first_submitted_at=None,
+            idempotency_deadline_at=None,
+        )
+        provider = _StubProvider(operation_id=str(attempt.operation_id))
+        service = self._service(provider)
+        result = await service.reconcile_batch(limit=10)
+        self.assertEqual(result.processed, 0)
+        self.assertEqual(provider.calls, [])
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.state, "canceled")
+
+    async def test_the_locked_transition_refuses_a_missing_submission_evidence(
+        self,
+    ) -> None:
+        attempt = await self._insert_attempt(
+            state="canceled",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+        )
+        async with AsyncSessionLocal() as session:
+            stored = await session.get(PaymentAttempt, attempt.id)
+        assert stored is not None
+        doctored = PaymentAttempt(
+            id=stored.id,
+            registration_id=stored.registration_id,
+            provider=stored.provider,
+            merchant_id=stored.merchant_id,
+            is_test_mode=stored.is_test_mode,
+            operation_id=stored.operation_id,
+            idempotency_key=stored.idempotency_key,
+            provider_payment_id=stored.provider_payment_id,
+            amount_kopecks=stored.amount_kopecks,
+            currency=stored.currency,
+            state=stored.state,
+            first_submitted_at=None,
+            idempotency_deadline_at=None,
+            return_target_version=stored.return_target_version,
+            return_target_kind=stored.return_target_kind,
+            return_target_path=stored.return_target_path,
+            return_url_sha256=stored.return_url_sha256,
+        )
+        factory = _DoctoredLedgerFactory(AsyncSessionLocal, doctored)
+        provider = _StubProvider(
+            status=YooKassaPaymentStatus.CANCELED,
+            operation_id=str(attempt.operation_id),
+        )
+        service = self._service(provider, session_factory=factory)
+        with self.assertRaises(ReconciliationStateError) as caught:
+            await service.reconcile_attempt(attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_UNSUBMITTED_OPERATION)
+        self.assertEqual(len(provider.calls), 1)
+        for fake in factory.fake_sessions:
+            self.assertEqual(fake.writes, [])
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.state, "canceled")
+        self.assertEqual(refreshed.first_submitted_at, attempt.first_submitted_at)
+
+    async def test_the_database_makes_the_submission_evidence_immutable(
+        self,
+    ) -> None:
+        attempt = await self._insert_attempt(
+            state="unknown",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+        )
+        with self.assertRaises(IntegrityError):
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    row = await session.get(PaymentAttempt, attempt.id)
+                    assert row is not None
+                    row.first_submitted_at = None
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.first_submitted_at, attempt.first_submitted_at)
+
+    # ------------------------------------------------------------------
+    # 11. The stale result and the contradiction
+    # ------------------------------------------------------------------
+
+    async def test_a_concurrent_stale_result_preserves_the_terminal_state(
+        self,
+    ) -> None:
+        attempt = await self._insert_attempt(
+            state="unknown",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+        )
+        provider = _CoordinatedProvider(
+            first_status=YooKassaPaymentStatus.SUCCEEDED,
+            second_status=YooKassaPaymentStatus.PENDING,
+            operation_id=str(attempt.operation_id),
+        )
+        service = self._service(provider)
+        payload = self._notification()
+
+        async def run_first() -> Any:
+            outcome = await service.reconcile_notification(payload)
+            provider.first_reconciliation_finished.set()
+            return outcome
+
+        async def run_second() -> Any:
+            return await service.reconcile_notification(payload)
+
+        first = asyncio.create_task(run_first())
+        await asyncio.wait_for(provider.first_call_started.wait(), timeout=15)
+        second = asyncio.create_task(run_second())
+        first_outcome, second_outcome = await asyncio.wait_for(
+            asyncio.gather(first, second), timeout=30
+        )
+
+        self.assertEqual(first_outcome.disposition, DISPOSITION_VERIFIED_SUCCESS)
+        self.assertEqual(second_outcome.disposition, DISPOSITION_NO_CHANGE)
+        self.assertEqual(second_outcome.reason, REASON_STALE_STATE)
+        self.assertEqual(second_outcome.attempt_state, "succeeded")
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.state, "succeeded")
+
+    async def test_a_concurrent_contradictory_terminal_result_is_a_conflict(
+        self,
+    ) -> None:
+        attempt = await self._insert_attempt(
+            state="unknown",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+        )
+        provider = _CoordinatedProvider(
+            first_status=YooKassaPaymentStatus.SUCCEEDED,
+            second_status=YooKassaPaymentStatus.CANCELED,
+            operation_id=str(attempt.operation_id),
+        )
+        service = self._service(provider)
+        payload = self._notification()
+
+        async def run_first() -> Any:
+            outcome = await service.reconcile_notification(payload)
+            provider.first_reconciliation_finished.set()
+            return outcome
+
+        async def run_second() -> Any:
+            return await service.reconcile_notification(payload)
+
+        first = asyncio.create_task(run_first())
+        await asyncio.wait_for(provider.first_call_started.wait(), timeout=15)
+        second = asyncio.create_task(run_second())
+        results = await asyncio.wait_for(
+            asyncio.gather(first, second, return_exceptions=True), timeout=30
+        )
+
+        self.assertEqual(results[0].disposition, DISPOSITION_VERIFIED_SUCCESS)
+        self.assertIsInstance(results[1], ReconciliationConflictError)
+        self.assertEqual(results[1].reason, REASON_TERMINAL_CONFLICT)
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.state, "succeeded")
+
+    async def test_a_fresh_request_after_a_terminal_state_does_not_hide_it(
+        self,
+    ) -> None:
+        attempt = await self._insert_attempt(
+            state="succeeded",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+        )
+        provider = _StubProvider(
+            status=YooKassaPaymentStatus.PENDING,
+            operation_id=str(attempt.operation_id),
+        )
+        service = self._service(provider)
+        with self.assertRaises(ReconciliationConflictError) as caught:
+            await service.reconcile_notification(self._notification())
+        self.assertEqual(caught.exception.reason, REASON_TERMINAL_CONFLICT)
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.state, "succeeded")
+
+    # ------------------------------------------------------------------
+    # 12. The sanitized database failures
+    # ------------------------------------------------------------------
+
+    async def test_a_database_read_failure_is_sanitized(self) -> None:
+        provider = _StubProvider()
+        service = self._service(
+            provider,
+            session_factory=_FailingReadSessionFactory(AsyncSessionLocal),
+        )
+        with self.assertRaises(ReconciliationPersistenceError) as caught:
+            await service.reconcile_notification(self._notification())
+        error = caught.exception
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        self.assertNotIn(_DB_FAILURE_MARKER, str(error))
+        for chained in _exception_chain(error):
+            self.assertNotIn(_DB_FAILURE_MARKER, str(chained))
+            self.assertNotIsInstance(chained, SQLAlchemyError)
+        self.assertEqual(provider.calls, [])
+
+    async def test_a_database_read_failure_of_the_batch_is_sanitized(self) -> None:
+        provider = _StubProvider()
+        service = self._service(
+            provider,
+            session_factory=_FailingReadSessionFactory(AsyncSessionLocal),
+        )
+        with self.assertRaises(ReconciliationPersistenceError) as caught:
+            await service.reconcile_batch(limit=10)
+        error = caught.exception
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        self.assertNotIn(_DB_FAILURE_MARKER, str(error))
+        self.assertEqual(provider.calls, [])
+
+    async def test_a_database_read_failure_of_an_explicit_request_is_sanitized(
+        self,
+    ) -> None:
+        provider = _StubProvider()
+        service = self._service(
+            provider,
+            session_factory=_FailingReadSessionFactory(AsyncSessionLocal),
+        )
+        with self.assertRaises(ReconciliationPersistenceError) as caught:
+            await service.reconcile_attempt(uuid4())
+        error = caught.exception
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        self.assertNotIn(_DB_FAILURE_MARKER, str(error))
+        self.assertEqual(provider.calls, [])
+
+    def test_a_malformed_operation_identity_is_sanitized(self) -> None:
+        for value in (
+            "not-a-uuid",
+            "x" * 4096,
+            str(uuid4()),
+            "urn:uuid:" + str(uuid4()),
+            str(uuid4()).upper(),
+        ):
+            with self.subTest(value=value[:24]):
+                payload = self._notification()
+                payload["object"]["metadata"] = {"operation_id": value}
+                with self.assertRaises(NotificationParseError) as caught:
+                    parse_payment_notification(payload)
+                self.assertIsNone(caught.exception.__cause__)
+                self.assertIsNone(caught.exception.__context__)
+
+    # ------------------------------------------------------------------
+    # 13. The parsed notification validation
+    # ------------------------------------------------------------------
+
+    async def test_a_directly_constructed_notification_is_validated(self) -> None:
+        factory = _TrackedSessionFactory(AsyncSessionLocal)
+        provider = _StubProvider()
+        service = self._service(provider, session_factory=factory)
+        invalid = [
+            PaymentNotification(
+                event="refund.succeeded",
+                provider_payment_id=_PROVIDER_PAYMENT_ID,
+                operation_id=None,
+            ),
+            PaymentNotification(
+                event=NOTIFICATION_EVENT_PAYMENT_SUCCEEDED,
+                provider_payment_id="not a provider payment id",
+                operation_id=None,
+            ),
+            PaymentNotification(
+                event=NOTIFICATION_EVENT_PAYMENT_SUCCEEDED,
+                provider_payment_id=_PROVIDER_PAYMENT_ID,
+                operation_id=uuid4(),
+            ),
+            PaymentNotification(
+                event=NOTIFICATION_EVENT_PAYMENT_SUCCEEDED,
+                provider_payment_id=_PROVIDER_PAYMENT_ID,
+                operation_id="not-a-uuid",
+            ),
+        ]
+        for notification in invalid:
+            with self.subTest(notification=notification):
+                with self.assertRaises(NotificationParseError):
+                    await service.reconcile_parsed_notification(notification)
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(factory.open_sessions, 0)
+        self.assertEqual(await self._attempt_count(), 0)
+
+    # ------------------------------------------------------------------
+    # 14. The explicit reconciliation of a succeeded payment
+    # ------------------------------------------------------------------
+
+    async def test_an_explicit_reconciliation_verifies_a_succeeded_payment(
+        self,
+    ) -> None:
+        attempt = await self._insert_attempt(
+            state="succeeded",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+            registration_id=self.registration_id,
+        )
+        provider = _StubProvider(operation_id=str(attempt.operation_id))
+        service = self._service(provider)
+        outcome = await service.reconcile_attempt(attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_ALREADY_SUCCEEDED)
+        self.assertEqual(outcome.attempt_state, "succeeded")
+        self.assertTrue(outcome.requires_registration_finalization)
+        self.assertEqual(len(provider.calls), 1)
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.state, "succeeded")
+        registration = await self._registration()
+        self.assertEqual(registration.status, "pending")
+        self.assertEqual(registration.payment_status, "pending")
+
+    async def test_the_batch_does_not_verify_a_succeeded_payment(self) -> None:
+        attempt = await self._insert_attempt(
+            state="succeeded",
+            provider_payment_id=_PROVIDER_PAYMENT_ID,
+        )
+        provider = _StubProvider(operation_id=str(attempt.operation_id))
+        service = self._service(provider)
+        result = await service.reconcile_batch(limit=10)
+        self.assertEqual(result.processed, 0)
+        self.assertEqual(provider.calls, [])
+        refreshed = await self._attempt(attempt.id)
+        self.assertEqual(refreshed.state, "succeeded")

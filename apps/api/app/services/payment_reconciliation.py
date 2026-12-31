@@ -37,6 +37,14 @@ What this slice does not do
   internal disposition that names the future canonical registration
   finalization flow. The atomic registration confirmation and the durable
   email transition stay mandatory follow-up scope.
+* It does not finalize a registration. An explicitly requested
+  reconciliation may verify a payment that was already recorded as
+  successful, so that an operation whose registration is still pending can
+  be checked again. The finalization itself belongs to the canonical
+  registration finalization flow, and that flow has to discover the durable
+  succeeded payments independently of the webhook delivery: a notification
+  is not a reliable discovery mechanism for a payment that was already
+  recorded as successful.
 * It does not capture a payment, does not refund, does not cancel a hold,
   does not submit a payment and does not repeat a provider request.
 * It does not assume that the expiry of the 24 hour idempotency window means
@@ -72,6 +80,31 @@ rewritten as canceled and a canceled payment is never resurrected. Two
 conflicting terminal provider results are a reconciliation exception, not a
 transition.
 
+The submission evidence
+-----------------------
+
+An attempt is only reconciled when it carries the evidence that it was
+actually submitted to the provider: a first submission and the deadline of
+its idempotency window. An attempt that was never submitted has no provider
+payment to verify, so it is never reconciled, not even when it already
+carries a provider payment identifier. The evidence is required on every
+reconciliation path: in the resolution of a notification, in an explicitly
+requested reconciliation, in the bounded batch and again under the lock of
+the transition.
+
+A stale result and a contradiction
+-----------------------------------
+
+The snapshot of an attempt is taken before the provider request, and it
+decides how a result is classified. A status request that started while the
+attempt was still nonterminal and that returns a nonterminal status after
+another reconciliation has already persisted a terminal state is stale: the
+terminal state is preserved. A genuinely contradictory terminal result, a
+success against a cancellation, always remains a reconciliation exception.
+A status request that started after a terminal state was already known and
+that returns an inconsistent state does not hide the inconsistency: it is a
+reconciliation exception as well.
+
 The provider request is never inside a database transaction
 -----------------------------------------------------------
 
@@ -90,8 +123,12 @@ header, a raw provider body, a redirect URL, a database statement, a
 database parameter or personal information. A database failure is never
 propagated: the sanitized error is raised outside of the database exception
 handler, so the database exception is not retained through the cause or the
-context of the raised error. A provider failure is reported as a sanitized
-retry disposition, and the durable state of the attempt is left unchanged.
+context of the raised error. Every ledger read is sanitized in the same
+way, so a failing read of the payment attempts never exposes a statement, a
+parameter or a connection detail either. The locals of the failing frames
+are not sanitized: no caller may dump a traceback of a reconciliation
+failure. A provider failure is reported as a sanitized retry disposition,
+and the durable state of the attempt is left unchanged.
 
 The activation blockers
 -----------------------
@@ -127,10 +164,10 @@ import asyncio
 import logging
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Final, Protocol
+from typing import Final, Protocol, TypeVar
 from uuid import UUID
 
 from sqlalchemy import select
@@ -158,6 +195,8 @@ from app.services.yookassa import (
 )
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 __all__ = [
     "DISPOSITION_ALREADY_SUCCEEDED",
@@ -199,6 +238,7 @@ __all__ = [
     "ReconciliationPersistenceError",
     "ReconciliationStateError",
     "parse_payment_notification",
+    "validate_payment_notification",
 ]
 
 #: The fixed object type of a provider notification.
@@ -291,14 +331,33 @@ REASON_PERSISTENCE_FAILED: Final = "persistence_failed"
 #: The upper bound of one reconciliation batch.
 MAX_RECONCILIATION_BATCH_SIZE: Final = 100
 
-#: The states of a payment attempt that a reconciliation may verify. An
-#: attempt that was never submitted has no provider payment to verify, and a
-#: terminal attempt is already final.
+#: The length of the canonical text form of a UUID. The length is checked
+#: before a value is parsed, so a hostile notification cannot make the
+#: parser work on an unbounded input.
+_CANONICAL_UUID_LENGTH: Final = 36
+
+#: The states of a payment attempt that an ordinary reconciliation may
+#: verify. An attempt that was never submitted has no provider payment to
+#: verify, and a terminal attempt is already final, so it is left to an
+#: explicitly requested reconciliation.
 _RECONCILABLE_STATES: Final = (
     "submitting",
     "unknown",
     "pending",
     "waiting_for_capture",
+)
+
+#: The states that an explicitly requested reconciliation may verify. An
+#: attempt that was never submitted is excluded, and a terminal attempt may
+#: be reconciled explicitly, so that a payment that was already recorded as
+#: successful can be verified again.
+_EXPLICITLY_RECONCILABLE_STATES: Final = (
+    "submitting",
+    "unknown",
+    "pending",
+    "waiting_for_capture",
+    "succeeded",
+    "canceled",
 )
 
 #: The progress of the nonterminal confirmed states. A state with a lower
@@ -500,6 +559,8 @@ class _AttemptSnapshot:
     amount_kopecks: int
     currency: str
     state: str
+    first_submitted_at: datetime | None
+    idempotency_deadline_at: datetime | None
 
 
 def _validate_merchant_id(value: object) -> str:
@@ -538,6 +599,63 @@ def _validate_batch_limit(value: object) -> int:
     return value
 
 
+def _has_submission_evidence(attempt: _AttemptSnapshot) -> bool:
+    """Return whether an attempt carries valid submission evidence.
+
+    An attempt that was never submitted to the provider has no first
+    submission and no idempotency deadline. Such an attempt is never
+    reconciled, not even when it already carries a provider payment
+    identifier: a provider payment can only be the answer to a request that
+    was actually sent.
+    """
+    first_submitted_at = attempt.first_submitted_at
+    deadline = attempt.idempotency_deadline_at
+    if first_submitted_at is None or deadline is None:
+        return False
+    return deadline > first_submitted_at
+
+
+def _submission_evidence(attempt: _AttemptSnapshot) -> tuple[datetime, datetime]:
+    """Validate the submission evidence of an attempt.
+
+    The evidence is the first submission and the deadline of the idempotency
+    window. It is required on every reconciliation path, before any provider
+    request and again under the lock of the transition.
+    """
+    first_submitted_at = attempt.first_submitted_at
+    deadline = attempt.idempotency_deadline_at
+    if (
+        not _has_submission_evidence(attempt)
+        or first_submitted_at is None
+        or deadline is None
+    ):
+        raise ReconciliationStateError(
+            "the attempt carries no submission evidence and is never reconciled",
+            reason=REASON_UNSUBMITTED_OPERATION,
+        )
+    return first_submitted_at, deadline
+
+
+async def _read_ledger(read: Callable[[], Awaitable[_T]]) -> _T:
+    """Run one ledger read and sanitize a database failure.
+
+    A database failure never exposes a statement, a parameter, a connection
+    detail or the original exception. The sanitized error is raised outside
+    of the database exception handler, so the database exception is not
+    retained through the cause or the context of the raised error.
+
+    A cancelled read is not a database failure: the cancellation of the task
+    is never swallowed.
+    """
+    try:
+        return await read()
+    except SQLAlchemyError:
+        logger.warning("the payment attempt ledger could not be read")
+    raise ReconciliationPersistenceError(
+        "the payment attempt ledger could not be read"
+    ) from None
+
+
 def _parse_operation_hint(body: Mapping[str, object]) -> UUID | None:
     """Read the optional opaque operation identity of a notification.
 
@@ -556,9 +674,15 @@ def _parse_operation_hint(body: Mapping[str, object]) -> UUID | None:
         return None
     if not isinstance(raw, str):
         raise NotificationParseError("the notification operation identity is malformed")
+    # The length is bounded before the value is parsed, so a hostile
+    # notification cannot make the parser work on an unbounded input.
+    if len(raw) != _CANONICAL_UUID_LENGTH:
+        raise NotificationParseError(
+            "the notification operation identity is malformed"
+        )
     try:
         parsed = uuid.UUID(raw)
-    except ValueError:
+    except (ValueError, AttributeError, TypeError):
         raise NotificationParseError(
             "the notification operation identity is malformed"
         ) from None
@@ -604,6 +728,49 @@ def parse_payment_notification(payload: object) -> PaymentNotification:
         provider_payment_id=payment_id,
         operation_id=operation_id,
     )
+
+
+def validate_payment_notification(
+    notification: PaymentNotification,
+) -> PaymentNotification:
+    """Validate a notification that was built outside the canonical parser.
+
+    The canonical parser is the only way to read a notification from the
+    provider, but a caller may also construct the value directly. The entry
+    point therefore enforces the same invariants as the parser, so an
+    unsupported event, a malformed provider payment identifier and an
+    invalid operation identity are refused before the database is touched
+    and before the provider is contacted.
+    """
+    if not isinstance(notification, PaymentNotification):
+        raise NotificationParseError("the notification is not a notification")
+    if (
+        not isinstance(notification.event, str)
+        or notification.event not in SUPPORTED_NOTIFICATION_EVENTS
+    ):
+        raise NotificationParseError("the notification event is not supported")
+    payment_id = notification.provider_payment_id
+    if not isinstance(payment_id, str) or not _PROVIDER_PAYMENT_ID_PATTERN.fullmatch(
+        payment_id
+    ):
+        raise NotificationParseError(
+            "the notification does not carry a valid provider payment id"
+        )
+    operation_id = notification.operation_id
+    if operation_id is not None:
+        if not isinstance(operation_id, UUID):
+            raise NotificationParseError(
+                "the notification operation identity is malformed"
+            )
+        if (
+            operation_id.version != OPERATION_ID_UUID_VERSION
+            or operation_id.variant != uuid.RFC_4122
+        ):
+            raise NotificationParseError(
+                "the notification operation identity is not a canonical "
+                "operation identity"
+            )
+    return notification
 
 
 def _state_for_status(status: YooKassaPaymentStatus) -> str:
@@ -689,9 +856,13 @@ class PaymentReconciliationService:
         """Reconcile the attempt a validated notification points at."""
         if not self._enabled:
             raise ReconciliationDisabledError("payment reconciliation is disabled")
+        # A notification that was built outside the canonical parser is
+        # validated with the same invariants, before the database is touched
+        # and before the provider is contacted.
+        validated = validate_payment_notification(notification)
         self._verify_provider_identity()
 
-        resolution = await self._resolve_notification(notification)
+        resolution = await self._resolve_notification(validated)
         if resolution.rejected_reason is not None:
             return ReconciliationOutcome(
                 disposition=DISPOSITION_REJECTED,
@@ -715,6 +886,12 @@ class PaymentReconciliationService:
         The attempt has to carry a provider payment identifier already: an
         attempt without one stays blocked and needs an operator or a
         verified notification.
+
+        An explicitly requested reconciliation may also verify a payment that
+        was already recorded as successful, so that an operation whose
+        registration is still pending can be checked again. It never
+        finalizes the registration: the registration finalization flow owns
+        that decision.
         """
         if not self._enabled:
             raise ReconciliationDisabledError("payment reconciliation is disabled")
@@ -738,7 +915,11 @@ class PaymentReconciliationService:
                 "the provider mode of the attempt does not match the configured mode",
                 reason=REASON_FOREIGN_SCOPE,
             )
-        if snapshot.state not in _RECONCILABLE_STATES:
+        # An attempt without submission evidence was never sent to the
+        # provider, so it is never reconciled, not even when it already
+        # carries a provider payment identifier.
+        _submission_evidence(snapshot)
+        if snapshot.state not in _EXPLICITLY_RECONCILABLE_STATES:
             raise ReconciliationStateError(
                 "the state of the attempt is not a state that may be reconciled"
             )
@@ -859,7 +1040,18 @@ class PaymentReconciliationService:
         an existing submitted attempt whose provider payment identifier is
         not bound yet, and it may never bind a payment to an attempt that
         was never submitted.
+
+        A database failure is sanitized: the read never exposes a statement,
+        a parameter, a connection detail or the original exception.
         """
+        return await _read_ledger(
+            lambda: self._resolve_notification_read(notification)
+        )
+
+    async def _resolve_notification_read(
+        self,
+        notification: PaymentNotification,
+    ) -> _Resolution:
         async with self._session_factory() as session:
             bound = await session.scalar(
                 select(PaymentAttempt).where(
@@ -878,6 +1070,15 @@ class PaymentReconciliationService:
                 ):
                     raise ReconciliationConflictError(
                         "the notification carries a conflicting operation identity"
+                    )
+                if not _has_submission_evidence(snapshot):
+                    # The attempt was never submitted to the provider, so it
+                    # is never reconciled, not even when it already carries
+                    # a provider payment identifier.
+                    return _Resolution(
+                        attempt=None,
+                        provider_payment_id=None,
+                        rejected_reason=REASON_UNSUBMITTED_OPERATION,
                     )
                 return _Resolution(
                     attempt=snapshot,
@@ -927,19 +1128,13 @@ class PaymentReconciliationService:
                     provider_payment_id=snapshot.provider_payment_id,
                     rejected_reason=None,
                 )
-            if snapshot.state == "created":
+            if not _has_submission_evidence(snapshot):
                 # A provider payment is never bound to an attempt that was
                 # never submitted.
                 return _Resolution(
                     attempt=None,
                     provider_payment_id=None,
                     rejected_reason=REASON_UNSUBMITTED_OPERATION,
-                )
-            if snapshot.state in TERMINAL_PAYMENT_STATES:
-                return _Resolution(
-                    attempt=None,
-                    provider_payment_id=None,
-                    rejected_reason=REASON_UNSUPPORTED_STATE,
                 )
             if snapshot.state not in _RECONCILABLE_STATES:
                 return _Resolution(
@@ -954,6 +1149,10 @@ class PaymentReconciliationService:
             )
 
     async def _load_attempt(self, attempt_id: UUID) -> _AttemptSnapshot:
+        """Read one attempt and sanitize a database failure."""
+        return await _read_ledger(lambda: self._load_attempt_read(attempt_id))
+
+    async def _load_attempt_read(self, attempt_id: UUID) -> _AttemptSnapshot:
         async with self._session_factory() as session:
             attempt = await session.scalar(
                 select(PaymentAttempt).where(PaymentAttempt.id == attempt_id)
@@ -973,7 +1172,21 @@ class PaymentReconciliationService:
         The page is ordered by the identifier of the attempt and the cursor
         is the last examined identifier, so the pagination is stable and a
         failing record never blocks the records behind it.
+
+        Only attempts with a bound provider payment, a reconcilable state
+        and valid submission evidence are part of the page. A database
+        failure is sanitized.
         """
+        return await _read_ledger(
+            lambda: self._load_batch_page_read(limit=limit, cursor=cursor)
+        )
+
+    async def _load_batch_page_read(
+        self,
+        *,
+        limit: int,
+        cursor: UUID | None,
+    ) -> list[_AttemptSnapshot]:
         async with self._session_factory() as session:
             query = (
                 select(PaymentAttempt)
@@ -983,6 +1196,8 @@ class PaymentReconciliationService:
                     PaymentAttempt.is_test_mode == self._expected_test_mode,
                     PaymentAttempt.provider_payment_id.is_not(None),
                     PaymentAttempt.state.in_(_RECONCILABLE_STATES),
+                    PaymentAttempt.first_submitted_at.is_not(None),
+                    PaymentAttempt.idempotency_deadline_at.is_not(None),
                 )
                 .order_by(PaymentAttempt.id)
             )
@@ -1008,6 +1223,9 @@ class PaymentReconciliationService:
         transaction that locks the attempt row and revalidates it.
         """
         amount_kopecks, operation_id = self._expected_identity(attempt)
+        # An attempt without submission evidence was never sent to the
+        # provider, so it is never verified against the provider.
+        _submission_evidence(attempt)
 
         payment, failure = await self._fetch_verified_payment(
             provider_payment_id=provider_payment_id,
@@ -1046,7 +1264,7 @@ class PaymentReconciliationService:
 
         target_state = _state_for_status(payment.status)
         return await self._apply_transition(
-            attempt_id=attempt.id,
+            attempt=attempt,
             provider_payment_id=provider_payment_id,
             target_state=target_state,
             provider_status=payment.status.value,
@@ -1172,7 +1390,7 @@ class PaymentReconciliationService:
     async def _apply_transition(
         self,
         *,
-        attempt_id: UUID,
+        attempt: _AttemptSnapshot,
         provider_payment_id: str,
         target_state: str,
         provider_status: str,
@@ -1180,16 +1398,20 @@ class PaymentReconciliationService:
     ) -> ReconciliationOutcome:
         """Apply the verified state to the attempt inside a short transaction.
 
-        The attempt row is locked and its identity and state are revalidated
-        under the lock. A terminal state is preserved, a newer durable state
-        is never overwritten by an older verification result and the provider
-        payment identifier is bound only once.
+        The attempt row is locked and its identity, its submission evidence
+        and its state are revalidated under the lock. The snapshot of the
+        attempt before the provider request decides how a result that
+        contradicts a newer durable state is classified.
+
+        A terminal state is preserved, a newer durable state is never
+        overwritten by an older verification result and the provider payment
+        identifier is bound only once.
         """
         persistence_failed = False
         outcome: ReconciliationOutcome
         try:
             outcome = await self._apply_transition_locked(
-                attempt_id=attempt_id,
+                attempt=attempt,
                 provider_payment_id=provider_payment_id,
                 target_state=target_state,
                 provider_status=provider_status,
@@ -1205,7 +1427,7 @@ class PaymentReconciliationService:
             outcome = ReconciliationOutcome(
                 disposition=DISPOSITION_REJECTED,
                 reason=REASON_PERSISTENCE_FAILED,
-                attempt_id=attempt_id,
+                attempt_id=attempt.id,
             )
         if persistence_failed:
             raise ReconciliationPersistenceError(
@@ -1216,7 +1438,7 @@ class PaymentReconciliationService:
     async def _apply_transition_locked(
         self,
         *,
-        attempt_id: UUID,
+        attempt: _AttemptSnapshot,
         provider_payment_id: str,
         target_state: str,
         provider_status: str,
@@ -1224,22 +1446,25 @@ class PaymentReconciliationService:
     ) -> ReconciliationOutcome:
         async with self._session_factory() as session:
             async with session.begin():
-                attempt = await session.scalar(
+                locked = await session.scalar(
                     select(PaymentAttempt)
-                    .where(PaymentAttempt.id == attempt_id)
+                    .where(PaymentAttempt.id == attempt.id)
                     .with_for_update()
                 )
-                if attempt is None:
+                if locked is None:
                     raise ReconciliationStateError("the payment attempt does not exist")
+                locked_snapshot = _snapshot(locked)
 
-                # The identity is revalidated under the lock: the row may
-                # have changed while the provider was contacted.
-                self._expected_identity(_snapshot(attempt))
+                # The identity and the submission evidence are revalidated
+                # under the lock: the row may have changed while the
+                # provider was contacted.
+                self._expected_identity(locked_snapshot)
+                _submission_evidence(locked_snapshot)
 
-                current_state = attempt.state
+                current_state = locked.state
                 if (
-                    attempt.provider_payment_id is not None
-                    and attempt.provider_payment_id != provider_payment_id
+                    locked.provider_payment_id is not None
+                    and locked.provider_payment_id != provider_payment_id
                 ):
                     raise ReconciliationConflictError(
                         "the attempt is bound to another provider payment"
@@ -1254,12 +1479,29 @@ class PaymentReconciliationService:
                                 else DISPOSITION_NO_CHANGE
                             ),
                             reason=REASON_DUPLICATE,
-                            attempt_id=attempt.id,
+                            attempt_id=locked.id,
                             attempt_state=current_state,
                             provider_status=provider_status,
                             requires_registration_finalization=(
                                 current_state == "succeeded"
                             ),
+                        )
+                    if (
+                        target_state not in TERMINAL_PAYMENT_STATES
+                        and attempt.state not in TERMINAL_PAYMENT_STATES
+                    ):
+                        # The status request started while the attempt was
+                        # still nonterminal and it returned a nonterminal
+                        # status. Another reconciliation has persisted the
+                        # terminal state in the meantime, so the newer
+                        # terminal state is preserved instead of being
+                        # reported as a contradiction.
+                        return ReconciliationOutcome(
+                            disposition=DISPOSITION_NO_CHANGE,
+                            reason=REASON_STALE_STATE,
+                            attempt_id=locked.id,
+                            attempt_state=current_state,
+                            provider_status=provider_status,
                         )
                     raise ReconciliationConflictError(
                         "the provider reports a result that contradicts the "
@@ -1271,7 +1513,7 @@ class PaymentReconciliationService:
                     return ReconciliationOutcome(
                         disposition=DISPOSITION_NO_CHANGE,
                         reason=REASON_DUPLICATE,
-                        attempt_id=attempt.id,
+                        attempt_id=locked.id,
                         attempt_state=current_state,
                         provider_status=provider_status,
                     )
@@ -1288,7 +1530,7 @@ class PaymentReconciliationService:
                     return ReconciliationOutcome(
                         disposition=DISPOSITION_NO_CHANGE,
                         reason=REASON_STALE_STATE,
-                        attempt_id=attempt.id,
+                        attempt_id=locked.id,
                         attempt_state=current_state,
                         provider_status=provider_status,
                     )
@@ -1301,10 +1543,10 @@ class PaymentReconciliationService:
                         "the state transition is not allowed by the ledger contract"
                     )
 
-                if attempt.provider_payment_id is None:
-                    attempt.provider_payment_id = provider_payment_id
-                attempt.state = target_state
-                attempt.updated_at = now
+                if locked.provider_payment_id is None:
+                    locked.provider_payment_id = provider_payment_id
+                locked.state = target_state
+                locked.updated_at = now
 
                 return ReconciliationOutcome(
                     disposition=(
@@ -1313,7 +1555,7 @@ class PaymentReconciliationService:
                         else DISPOSITION_STATE_RECORDED
                     ),
                     reason=REASON_APPLIED,
-                    attempt_id=attempt.id,
+                    attempt_id=locked.id,
                     attempt_state=target_state,
                     provider_status=provider_status,
                     requires_registration_finalization=target_state == "succeeded",
@@ -1376,4 +1618,6 @@ def _snapshot(attempt: PaymentAttempt) -> _AttemptSnapshot:
         amount_kopecks=attempt.amount_kopecks,
         currency=attempt.currency,
         state=attempt.state,
+        first_submitted_at=attempt.first_submitted_at,
+        idempotency_deadline_at=attempt.idempotency_deadline_at,
     )
