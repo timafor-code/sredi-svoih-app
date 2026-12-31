@@ -83,6 +83,146 @@ class RegistrationWriteResult:
     created: bool
 
 
+@dataclass(frozen=True)
+class RegistrationSelectionSnapshot:
+    """One persisted participation option selection of a registration.
+
+    The values are the exact integers that were stored with the
+    registration, so a caller can derive a payable amount from trusted
+    server state alone.
+    """
+
+    option_id: UUID | None
+    quantity: int
+    unit_price_amount: int
+    total_amount: int
+    currency: str
+    is_donation: bool
+
+
+@dataclass(frozen=True)
+class RegistrationPriceSnapshot:
+    """The server-owned price snapshot of a registration."""
+
+    selections: tuple[RegistrationSelectionSnapshot, ...]
+    amount_rubles: int
+    currency: str | None
+
+
+@dataclass(frozen=True)
+class PreparedRegistration:
+    """The canonical, validated result of a registration request.
+
+    It carries the server-owned price snapshot of the selected options, so
+    a caller can derive and validate a payable amount from trusted server
+    state alone.
+    """
+
+    event: Event
+    occurrence: EventOccurrence | None
+    selections: tuple[RegistrationSelectionSnapshot, ...]
+    seats_count: int
+
+
+def _selection_snapshot(
+    selection: _PreparedSelection,
+) -> RegistrationSelectionSnapshot:
+    """Return the server-owned price snapshot of one prepared selection."""
+    return RegistrationSelectionSnapshot(
+        option_id=selection.option.id,
+        quantity=selection.quantity,
+        unit_price_amount=selection.option.price_amount,
+        total_amount=selection.option.price_amount * selection.quantity,
+        currency=selection.option.price_currency,
+        is_donation=selection.option.is_donation,
+    )
+
+
+async def prepare_registration(
+    session: AsyncSession,
+    *,
+    event_id: UUID,
+    payload: RegisterEventRequest,
+    member_community_ids: Sequence[UUID] = (),
+    required_registration_mode: str | None = None,
+) -> PreparedRegistration:
+    """Lock and validate a registration request without writing anything.
+
+    It applies the canonical event and occurrence locks, the canonical
+    registration window rules and the canonical participation option
+    validation. The payment checkout uses it to validate a purchase before
+    any row is written, so an amount that cannot be stored never reaches a
+    registration.
+    """
+    event = await _lock_visible_event(session, event_id, member_community_ids)
+    if (
+        required_registration_mode is not None
+        and event.registration_mode != required_registration_mode
+    ):
+        raise _state_conflict(
+            "The registration mode of this event is not available for this flow",
+            code="registration_mode_not_available",
+        )
+    if event.registration_mode not in INTERNAL_REGISTRATION_MODES:
+        raise _validation_error(
+            "Internal registration is not available for this event",
+        )
+
+    has_occurrences = await _event_has_occurrences(session, event.id)
+    if _requires_occurrence(event, payload, has_occurrences=has_occurrences):
+        raise _validation_error("occurrence_id is required for this event")
+    occurrence = await _lock_occurrence(session, event, payload.occurrence_id)
+    prepared, _drafts, seats_count, _legacy = await _prepare_options(
+        session,
+        event,
+        payload,
+    )
+    return PreparedRegistration(
+        event=event,
+        occurrence=occurrence,
+        selections=tuple(_selection_snapshot(item) for item in prepared),
+        seats_count=seats_count,
+    )
+
+
+async def lock_purchase_registrations(
+    session: AsyncSession,
+    *,
+    event_id: UUID,
+    user_id: UUID,
+    occurrence_id: UUID | None,
+    include_inactive: bool = False,
+) -> list[EventRegistration]:
+    """Lock the registrations of one purchase for one user.
+
+    The default covers the canonical duplicate status set. The payment
+    checkout also asks for the registrations outside that set, because a
+    registration that is no longer active can still carry an open payment
+    operation that must not be bypassed.
+    """
+    conditions = [
+        EventRegistration.event_id == event_id,
+        EventRegistration.user_id == user_id,
+        occurrence_match(EventRegistration.occurrence_id, occurrence_id),
+    ]
+    if not include_inactive:
+        conditions.append(
+            EventRegistration.status.in_(DUPLICATE_BLOCKING_REGISTRATION_STATUSES)
+        )
+    return list(
+        await session.scalars(
+            select(EventRegistration)
+            .where(*conditions)
+            .order_by(
+                EventRegistration.registered_at,
+                EventRegistration.created_at,
+                EventRegistration.id,
+            )
+            .with_for_update(),
+        ),
+    )
+
+
 @asynccontextmanager
 async def _transaction_scope(session: AsyncSession) -> AsyncIterator[None]:
     if session.in_transaction():
@@ -174,7 +314,7 @@ def _visible_event_filter(member_community_ids: Sequence[UUID]):
     )
 
 
-def _occurrence_match(column, occurrence_id: UUID | None):
+def occurrence_match(column, occurrence_id: UUID | None):
     if occurrence_id is None:
         return column.is_(None)
     return column == occurrence_id
@@ -274,7 +414,7 @@ async def _lock_existing_active_registration(
     conditions = [
         EventRegistration.event_id == event_id,
         EventRegistration.user_id == user_id,
-        _occurrence_match(EventRegistration.occurrence_id, occurrence_id),
+        occurrence_match(EventRegistration.occurrence_id, occurrence_id),
         EventRegistration.status.in_(DUPLICATE_BLOCKING_REGISTRATION_STATUSES),
     ]
 
@@ -620,7 +760,7 @@ async def _taken_capacity_unit_seats(
         .where(
             EventRegistrationCapacityReservation.event_id == event_id,
             EventRegistrationCapacityReservation.capacity_unit_id == capacity_unit_id,
-            _occurrence_match(
+            occurrence_match(
                 EventRegistrationCapacityReservation.occurrence_id,
                 occurrence_id,
             ),
@@ -639,7 +779,7 @@ async def _taken_legacy_seats(
     taken = await session.scalar(
         select(func.coalesce(func.sum(EventRegistration.seats_count), 0)).where(
             EventRegistration.event_id == event_id,
-            _occurrence_match(EventRegistration.occurrence_id, occurrence_id),
+            occurrence_match(EventRegistration.occurrence_id, occurrence_id),
             EventRegistration.status.in_(LEGACY_CAPACITY_STATUSES),
         ),
     )
@@ -723,6 +863,7 @@ async def _create_registration(
     prepared_selections: Sequence[_PreparedSelection],
     reservation_drafts: Sequence[_CapacityReservationDraft],
     seats_count: int,
+    confirm: bool = True,
 ) -> EventRegistration:
     now = _now()
     registration = EventRegistration(
@@ -740,7 +881,11 @@ async def _create_registration(
         payment_status=_initial_payment_status(event),
         payment_id=None,
     )
-    confirm_registration(registration, now=now)
+    # The payment-required flow creates a pending registration and keeps
+    # the confirmation for the separately approved confirmation contract.
+    # The default keeps the canonical behaviour of this service.
+    if confirm:
+        confirm_registration(registration, now=now)
     session.add(registration)
     await session.flush()
 
@@ -1003,8 +1148,15 @@ async def register_user_for_event(
     source_channel: str,
     member_community_ids: Sequence[UUID] = (),
     allow_closed_registration: bool = False,
+    confirm_registration_immediately: bool = True,
 ) -> RegistrationWriteResult:
-    """Create or return a registration inside the caller's transaction."""
+    """Create or return a registration inside the caller's transaction.
+
+    The confirmation flag keeps the canonical behaviour: the registration is
+    confirmed as part of its creation. The payment-required flow creates a
+    pending registration instead and leaves the confirmation to the
+    separately approved confirmation contract.
+    """
     if source_channel not in {"mobile", "public_web", "admin"}:
         raise ValueError("unsupported registration source channel")
 
@@ -1056,8 +1208,45 @@ async def register_user_for_event(
         prepared_selections=prepared_selections,
         reservation_drafts=reservation_drafts,
         seats_count=seats_count,
+        confirm=confirm_registration_immediately,
     )
     return RegistrationWriteResult(registration=registration, created=True)
+
+
+async def load_registration_price_snapshot(
+    session: AsyncSession,
+    registration: EventRegistration,
+) -> RegistrationPriceSnapshot:
+    """Load the persisted price snapshot of a registration.
+
+    The snapshot is the trusted source of a payable amount: it holds the
+    price that was stored with the registration, never a price that a
+    client supplied. The amounts are exact integer rubles, so a caller can
+    convert them to integer kopecks without floating point arithmetic.
+    """
+    rows = list(
+        await session.scalars(
+            select(EventRegistrationOptionSelection)
+            .where(EventRegistrationOptionSelection.registration_id == registration.id)
+            .order_by(EventRegistrationOptionSelection.id),
+        ),
+    )
+    selections = tuple(
+        RegistrationSelectionSnapshot(
+            option_id=row.option_id,
+            quantity=row.quantity,
+            unit_price_amount=row.unit_price_amount,
+            total_amount=row.total_amount,
+            currency=row.currency,
+            is_donation=row.is_donation,
+        )
+        for row in rows
+    )
+    return RegistrationPriceSnapshot(
+        selections=selections,
+        amount_rubles=sum(row.total_amount for row in selections),
+        currency=selections[0].currency if selections else None,
+    )
 
 
 async def cancel_future_free_registrations_for_erasure(

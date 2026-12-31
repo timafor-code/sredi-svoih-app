@@ -14,6 +14,7 @@ from app.services.yookassa import (
     MAX_AMOUNT_KOPECKS,
     MAX_IDEMPOTENCY_KEY_LENGTH,
     YOOKASSA_API_ORIGIN,
+    YOOKASSA_PROVIDER_NAME,
     YooKassaAmbiguousError,
     YooKassaClient,
     YooKassaError,
@@ -81,6 +82,7 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
         handler: Any,
         *,
         expected_test_mode: bool = True,
+        shop_id: str = SYNTHETIC_SHOP_ID,
         **kwargs: Any,
     ) -> tuple[YooKassaClient, list[httpx.Request]]:
         captured: list[httpx.Request] = []
@@ -90,7 +92,7 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
             return handler(request)
 
         client = YooKassaClient(
-            shop_id=SYNTHETIC_SHOP_ID,
+            shop_id=shop_id,
             secret=SYNTHETIC_SECRET,
             expected_test_mode=expected_test_mode,
             transport=httpx.MockTransport(_handler),
@@ -481,6 +483,69 @@ class YooKassaAdapterTests(unittest.IsolatedAsyncioTestCase):
 
                 # A rejected identity leaves the payment outcome unknown.
                 self.assertIsInstance(raised.exception, YooKassaAmbiguousError)
+
+    async def test_adapter_exposes_a_non_secret_provider_identity(self) -> None:
+        client, _ = self._client(self._ok_handler(_payment_payload()))
+
+        async with client:
+            self.assertEqual(client.provider_name, YOOKASSA_PROVIDER_NAME)
+            self.assertEqual(client.merchant_identity, SYNTHETIC_SHOP_ID)
+            self.assertTrue(client.expected_test_mode)
+
+        live_client, _ = self._client(
+            self._ok_handler(_payment_payload()),
+            expected_test_mode=False,
+        )
+
+        async with live_client:
+            self.assertEqual(live_client.provider_name, YOOKASSA_PROVIDER_NAME)
+            self.assertEqual(live_client.merchant_identity, SYNTHETIC_SHOP_ID)
+            self.assertFalse(live_client.expected_test_mode)
+
+    def test_the_provider_identity_never_exposes_the_api_secret(self) -> None:
+        client, _ = self._client(self._ok_handler(_payment_payload()))
+
+        self.assertNotIn(SYNTHETIC_SECRET, client.provider_name)
+        self.assertNotIn(SYNTHETIC_SECRET, client.merchant_identity)
+        self.assertNotIn(SYNTHETIC_SECRET, repr(client))
+
+    async def test_the_merchant_identity_is_the_validated_recipient_account(
+        self,
+    ) -> None:
+        operation_id = operation_id_for_idempotency_key(SYNTHETIC_IDEMPOTENCY_KEY)
+        client, _ = self._client(
+            self._ok_handler(
+                _payment_payload(account_id=SYNTHETIC_SHOP_ID, operation_id=operation_id)
+            )
+        )
+
+        async with client:
+            self.assertEqual(client.merchant_identity, SYNTHETIC_SHOP_ID)
+            payment = await client.create_payment(
+                amount_kopecks=10000,
+                idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                return_url=SYNTHETIC_RETURN_URL,
+            )
+
+        self.assertEqual(payment.payment_id, PAYMENT_ID)
+
+    async def test_another_merchant_identity_rejects_the_same_recipient(self) -> None:
+        operation_id = operation_id_for_idempotency_key(SYNTHETIC_IDEMPOTENCY_KEY)
+        client, _ = self._client(
+            self._ok_handler(
+                _payment_payload(account_id=SYNTHETIC_SHOP_ID, operation_id=operation_id)
+            ),
+            shop_id="another-shop-0002",
+        )
+
+        async with client:
+            self.assertEqual(client.merchant_identity, "another-shop-0002")
+            with self.assertRaises(YooKassaProtocolError):
+                await client.create_payment(
+                    amount_kopecks=10000,
+                    idempotency_key=SYNTHETIC_IDEMPOTENCY_KEY,
+                    return_url=SYNTHETIC_RETURN_URL,
+                )
 
     async def test_operation_id_mismatch_is_rejected(self) -> None:
         client, _ = self._client(

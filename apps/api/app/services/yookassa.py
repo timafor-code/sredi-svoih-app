@@ -103,6 +103,7 @@ __all__ = [
     "MAX_AMOUNT_KOPECKS",
     "MAX_IDEMPOTENCY_KEY_LENGTH",
     "YOOKASSA_API_ORIGIN",
+    "YOOKASSA_PROVIDER_NAME",
     "YooKassaAmbiguousError",
     "YooKassaClient",
     "YooKassaError",
@@ -118,6 +119,10 @@ __all__ = [
 ]
 
 YOOKASSA_API_ORIGIN: Final = "https://api.yookassa.ru"
+#: The non-secret provider identity of this adapter. It is stored with a
+#: payment attempt, so a caller can bind its configuration to the adapter
+#: that actually performs the request.
+YOOKASSA_PROVIDER_NAME: Final = "yookassa"
 YOOKASSA_PAYMENTS_PATH: Final = "/v3/payments"
 YOOKASSA_CURRENCY: Final = "RUB"
 YOOKASSA_CONFIRMATION_TYPE: Final = "redirect"
@@ -407,6 +412,35 @@ class YooKassaClient:
             trust_env=False,
             transport=transport,
         )
+
+    @property
+    def provider_name(self) -> str:
+        """The non-secret provider identity of this adapter.
+
+        The identity contract lets a caller bind its configuration to the
+        adapter that performs the request. It never carries a credential.
+        """
+        return YOOKASSA_PROVIDER_NAME
+
+    @property
+    def merchant_identity(self) -> str:
+        """The non-secret merchant identity this adapter authenticates as.
+
+        The shop id is not a secret: the secret is the API key. The
+        identity is exposed so that a caller can refuse a configuration
+        that does not match the adapter.
+        """
+        return self._shop_id
+
+    @property
+    def expected_test_mode(self) -> bool:
+        """The provider mode this adapter expects the provider to report.
+
+        The adapter validates the reported mode of every provider response
+        against this value, and the caller validates its own configuration
+        against it as well.
+        """
+        return self._expected_test_mode
 
     async def aclose(self) -> None:
         await self._client.aclose()
