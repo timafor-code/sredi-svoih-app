@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -57,6 +57,10 @@ class _PreparedSelection:
     option: EventParticipationOption
     quantity: int
     seats_count: int
+    #: The capacity units that the option reserved and the seats that
+    #: every unit holds per quantity. An empty topology of a selection
+    #: that reserves seats proves a legacy hold.
+    capacity_topology: tuple[tuple[UUID, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -659,15 +663,31 @@ async def _prepare_options(
     )
     reservation_drafts: list[_CapacityReservationDraft] = []
     legacy_seats_count = 0
+    topologized: list[_PreparedSelection] = []
     for selection in prepared:
         if selection.seats_count <= 0:
+            # A selection that reserves no seat has no capacity topology.
+            topologized.append(replace(selection, capacity_topology=()))
             continue
 
         option_mappings = mappings.get(selection.option.id, [])
         if not option_mappings:
+            # The option reserves seats but was never mapped to a
+            # capacity unit. The empty topology is the durable proof of
+            # that legacy hold.
             legacy_seats_count += selection.seats_count
+            topologized.append(replace(selection, capacity_topology=()))
             continue
 
+        topologized.append(
+            replace(
+                selection,
+                capacity_topology=tuple(
+                    (capacity_unit.id, seats_per_quantity)
+                    for capacity_unit, seats_per_quantity in option_mappings
+                ),
+            ),
+        )
         for capacity_unit, seats_per_quantity in option_mappings:
             reservation_drafts.append(
                 _CapacityReservationDraft(
@@ -683,7 +703,7 @@ async def _prepare_options(
         legacy_seats_count = payload.seats_count
 
     return (
-        prepared,
+        topologized,
         reservation_drafts,
         registration_seats_count,
         legacy_seats_count,
@@ -852,6 +872,34 @@ def confirm_registration(
     return True
 
 
+def _capacity_topology_snapshot(
+    selection: _PreparedSelection,
+) -> list[dict[str, object]] | None:
+    """Return the durable capacity topology of one prepared selection.
+
+    The snapshot is the evidence of the capacity hold of the selection:
+    the capacity units that the option reserved and the seats that every
+    unit holds per quantity. An empty list proves a legacy hold, an
+    option that reserves seats but was never mapped to a capacity unit.
+    A selection that reserves no seat has no topology at all.
+
+    Only a capacity counting, non-donation selection can own a topology,
+    so a donation and a selection without a seat never carry one.
+    """
+    option = selection.option
+    if selection.seats_count <= 0:
+        return None
+    if not option.counts_toward_capacity or option.is_donation:
+        return None
+    return [
+        {
+            "capacity_unit_id": str(capacity_unit_id),
+            "seats_per_quantity": seats_per_quantity,
+        }
+        for capacity_unit_id, seats_per_quantity in selection.capacity_topology
+    ]
+
+
 async def _create_registration(
     session: AsyncSession,
     *,
@@ -907,6 +955,7 @@ async def _create_registration(
                 ),
                 seats_count=selection.seats_count,
                 is_donation=option.is_donation,
+                capacity_topology_snapshot=_capacity_topology_snapshot(selection),
             ),
         )
 

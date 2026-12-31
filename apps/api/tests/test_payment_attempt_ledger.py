@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -71,6 +72,10 @@ _EXPECTED_TEST_HOST = "api_test_postgres"
 _EXPECTED_TEST_USER = "sredi_api_test"
 _EXPECTED_TEST_DATABASE = "sredi_api_test"
 _SCRATCH_DATABASE = "sredi_api_test_ledger_downgrade"
+#: The scratch database of the topology downgrade tests. It is separate
+#: from the scratch database of the ledger, so the two downgrade tests
+#: never share a revision.
+_TOPOLOGY_SCRATCH_DATABASE = "sredi_api_test_topology_downgrade"
 
 _SCRATCH_ROOT = "/app"
 
@@ -386,7 +391,10 @@ class PaymentAttemptLedgerTests(unittest.IsolatedAsyncioTestCase):
         revision = script.get_revision("20261230120000")
         self.assertIsNotNone(revision)
         self.assertEqual(revision.down_revision, "20261228120000")
-        self.assertEqual(script.get_current_head(), "20261230120000")
+        topology = script.get_revision("20261231180000")
+        self.assertIsNotNone(topology)
+        self.assertEqual(topology.down_revision, "20261230120000")
+        self.assertEqual(script.get_current_head(), "20261231180000")
 
     async def test_database_is_at_the_alembic_head(self) -> None:
         expected = ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
@@ -1610,13 +1618,18 @@ class PaymentAttemptLedgerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(remaining)
 
 
-class PaymentAttemptLedgerDowngradeTests(unittest.IsolatedAsyncioTestCase):
-    """The downgrade of the ledger revision may not destroy a record.
+class _ScratchDatabaseCase:
+    """A scratch database of the disposable test container.
 
-    The downgrade runs against a scratch database of the same disposable
-    test container, so the shared test database of the suite keeps its
-    schema and its revision.
+    The migration tests run against a scratch database of the same
+    disposable test container, so the shared test database of the suite
+    keeps its schema and its revision. Every test case of this mixin
+    owns its scratch database, so the revisions of two test cases never
+    interfere.
     """
+
+    #: The name of the scratch database of this test case.
+    _SCRATCH_DATABASE_NAME = _SCRATCH_DATABASE
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1648,19 +1661,19 @@ class PaymentAttemptLedgerDowngradeTests(unittest.IsolatedAsyncioTestCase):
             (
                 parsed.scheme,
                 parsed.netloc,
-                f"/{_SCRATCH_DATABASE}",
+                f"/{cls._SCRATCH_DATABASE_NAME}",
                 parsed.query,
                 parsed.fragment,
             )
         )
 
-    @staticmethod
-    def _run_alembic(*arguments: str) -> subprocess.CompletedProcess[str]:
+    @classmethod
+    def _run_alembic(cls, *arguments: str) -> subprocess.CompletedProcess[str]:
         alembic = shutil.which("alembic")
         if alembic is None:
             raise RuntimeError("the alembic command line is not available")
         environment = dict(os.environ)
-        environment["DATABASE_URL"] = PaymentAttemptLedgerDowngradeTests._scratch_dsn
+        environment["DATABASE_URL"] = cls._scratch_dsn
         environment["APP_ENV"] = "test"
         return subprocess.run(
             [alembic, *arguments],
@@ -1683,7 +1696,9 @@ class PaymentAttemptLedgerDowngradeTests(unittest.IsolatedAsyncioTestCase):
                 database="postgres",
             )
             try:
-                await connection.execute(f'CREATE DATABASE "{_SCRATCH_DATABASE}"')
+                await connection.execute(
+                    f'CREATE DATABASE "{cls._SCRATCH_DATABASE_NAME}"'
+                )
             finally:
                 await connection.close()
 
@@ -1702,7 +1717,8 @@ class PaymentAttemptLedgerDowngradeTests(unittest.IsolatedAsyncioTestCase):
             )
             try:
                 await connection.execute(
-                    f'DROP DATABASE IF EXISTS "{_SCRATCH_DATABASE}" WITH (FORCE)'
+                    f'DROP DATABASE IF EXISTS "{cls._SCRATCH_DATABASE_NAME}" '
+                    "WITH (FORCE)"
                 )
             finally:
                 await connection.close()
@@ -1721,6 +1737,15 @@ class PaymentAttemptLedgerDowngradeTests(unittest.IsolatedAsyncioTestCase):
                 )
         finally:
             await scratch_engine.dispose()
+
+
+class PaymentAttemptLedgerDowngradeTests(
+    _ScratchDatabaseCase,
+    unittest.IsolatedAsyncioTestCase,
+):
+    """The downgrade of the ledger revision may not destroy a record."""
+
+    _SCRATCH_DATABASE_NAME = _SCRATCH_DATABASE
 
     async def _scratch_ledger_rows(self) -> int:
         scratch_engine = await self._scratch_engine()
@@ -1842,17 +1867,23 @@ class PaymentAttemptLedgerDowngradeTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_downgrade_succeeds_while_the_ledger_is_empty(self) -> None:
         await self._clear_scratch_ledger()
         self.assertEqual(await self._scratch_ledger_rows(), 0)
+        # The newer revisions are left first, so the downgrade of the
+        # ledger revision is the one that is exercised.
+        self._run_alembic("downgrade", "20261230120000")
         result = self._run_alembic("downgrade", "-1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(await self._scratch_revision(), "20261228120000")
         result = self._run_alembic("upgrade", "head")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(await self._scratch_revision(), "20261230120000")
+        self.assertEqual(await self._scratch_revision(), "20261231180000")
 
     async def test_the_downgrade_is_refused_while_the_ledger_holds_a_record(self) -> None:
         await self._clear_scratch_ledger()
         await self._seed_scratch_ledger_row()
         self.assertEqual(await self._scratch_ledger_rows(), 1)
+        # The newer revisions are left first, so the downgrade of the
+        # ledger revision is the one that is refused.
+        self._run_alembic("downgrade", "20261230120000")
         result = self._run_alembic("downgrade", "-1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("the payment attempt ledger is not empty", result.stderr)
@@ -1872,3 +1903,279 @@ class PaymentAttemptLedgerDowngradeTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await scratch_engine.dispose()
         self.assertEqual(int(columns), 19)
+
+
+class CapacityTopologyDowngradeTests(
+    _ScratchDatabaseCase,
+    unittest.IsolatedAsyncioTestCase,
+):
+    """The downgrade of the topology revision may not destroy evidence.
+
+    The revision adds the durable capacity hold topology of a selection.
+    The downgrade removes it again, but it is refused while the column
+    holds evidence, because a rollback would destroy the proof of the
+    holds of the registrations that were written in the meantime.
+    """
+
+    _SCRATCH_DATABASE_NAME = _TOPOLOGY_SCRATCH_DATABASE
+    _TOPOLOGY_REVISION = "20261231180000"
+    _PARENT_REVISION = "20261230120000"
+
+    async def _ensure_head(self) -> None:
+        """Bring the scratch database back to the current head."""
+        if await self._scratch_revision() != self._TOPOLOGY_REVISION:
+            result = self._run_alembic("upgrade", "head")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    async def _scratch_evidence_rows(self) -> int:
+        """Count the rows that carry a durable hold evidence."""
+        scratch_engine = await self._scratch_engine()
+        try:
+            async with scratch_engine.connect() as connection:
+                rows = await connection.scalar(
+                    text(
+                        "SELECT count(*) FROM event_registration_option_selections "
+                        "WHERE capacity_topology_snapshot IS NOT NULL"
+                    )
+                )
+        finally:
+            await scratch_engine.dispose()
+        return int(rows)
+
+    async def _scratch_topology_column_count(self) -> int:
+        scratch_engine = await self._scratch_engine()
+        try:
+            async with scratch_engine.connect() as connection:
+                columns = await connection.scalar(
+                    text(
+                        "SELECT count(*) FROM information_schema.columns "
+                        "WHERE table_name = 'event_registration_option_selections' "
+                        "AND column_name = 'capacity_topology_snapshot'"
+                    )
+                )
+        finally:
+            await scratch_engine.dispose()
+        return int(columns)
+
+    async def _scratch_topology_constraint_count(self) -> int:
+        scratch_engine = await self._scratch_engine()
+        try:
+            async with scratch_engine.connect() as connection:
+                constraints = await connection.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_constraint "
+                        "WHERE conrelid = "
+                        "'event_registration_option_selections'::regclass "
+                        "AND conname = "
+                        "'event_registration_option_selections_topology_selection_check'"
+                    )
+                )
+        finally:
+            await scratch_engine.dispose()
+        return int(constraints)
+
+    async def _scratch_stored_topology(self, selection_id: UUID) -> object:
+        scratch_engine = await self._scratch_engine()
+        try:
+            async with scratch_engine.connect() as connection:
+                stored = await connection.scalar(
+                    text(
+                        "SELECT capacity_topology_snapshot "
+                        "FROM event_registration_option_selections WHERE id = :id"
+                    ),
+                    {"id": selection_id},
+                )
+        finally:
+            await scratch_engine.dispose()
+        if isinstance(stored, str):
+            return json.loads(stored)
+        return stored
+
+    async def _clear_scratch_selections(self) -> None:
+        """Remove every synthetic selection of the scratch database."""
+        scratch_engine = await self._scratch_engine()
+        try:
+            async with scratch_engine.begin() as connection:
+                await connection.execute(
+                    text("DELETE FROM event_registration_option_selections")
+                )
+        finally:
+            await scratch_engine.dispose()
+
+    async def _seed_scratch_registration(self) -> UUID:
+        """Insert a synthetic registration of a synthetic event."""
+        scratch_engine = await self._scratch_engine()
+        now = datetime.now(UTC).replace(microsecond=0)
+        community_id = uuid4()
+        user_id = uuid4()
+        event_id = uuid4()
+        registration_id = uuid4()
+        try:
+            async with scratch_engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "INSERT INTO communities (id, name, city, slug, created_at) "
+                        "VALUES (:id, :name, 'Moscow', :slug, now())"
+                    ),
+                    {
+                        "id": community_id,
+                        "name": "Topology downgrade tests",
+                        "slug": f"topology-{community_id.hex[:20]}",
+                    },
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO app_users (id, email, password_hash, "
+                        "account_origin, claim_state, claimed_at, status, "
+                        "created_at, updated_at) "
+                        "VALUES (:id, :email, 'test-hash', 'password_signup', "
+                        "'claimed', :claimed_at, 'active', now(), now())"
+                    ),
+                    {
+                        "id": user_id,
+                        "email": f"topology-{user_id.hex}@example.invalid",
+                        "claimed_at": now,
+                    },
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO event_categories (community_id, slug, title, "
+                        "color, icon, created_at, updated_at) "
+                        "VALUES (:community_id, 'community', 'Community', "
+                        "'#123456', '*', now(), now())"
+                    ),
+                    {"community_id": community_id},
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO events (id, community_id, title, starts_at, "
+                        "category, registration_mode, created_at, updated_at) "
+                        "VALUES (:id, :community_id, 'Topology event', "
+                        ":starts_at, 'community', 'internal_paid', now(), now())"
+                    ),
+                    {
+                        "id": event_id,
+                        "community_id": community_id,
+                        "starts_at": now + timedelta(days=1),
+                    },
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO event_registrations (id, event_id, user_id, "
+                        "source_channel, status, created_at, updated_at) "
+                        "VALUES (:id, :event_id, :user_id, 'mobile', 'pending', "
+                        "now(), now())"
+                    ),
+                    {
+                        "id": registration_id,
+                        "event_id": event_id,
+                        "user_id": user_id,
+                    },
+                )
+        finally:
+            await scratch_engine.dispose()
+        return registration_id
+
+    async def _seed_scratch_selection(
+        self,
+        registration_id: UUID,
+        *,
+        topology: str | None = None,
+        with_topology_column: bool = True,
+    ) -> UUID:
+        """Insert one synthetic selection of a synthetic registration."""
+        scratch_engine = await self._scratch_engine()
+        selection_id = uuid4()
+        columns = (
+            "id, registration_id, title_snapshot, option_type_snapshot, "
+            "quantity, unit_price_amount, total_amount, currency, "
+            "counts_toward_capacity, seats_count, is_donation"
+        )
+        values = (
+            ":id, :registration_id, 'Topology option', 'participation', "
+            "1, 1000, 1000, 'RUB', true, 1, false"
+        )
+        if with_topology_column:
+            columns += ", capacity_topology_snapshot"
+            values += ", CAST(:topology AS jsonb)"
+        try:
+            async with scratch_engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "INSERT INTO event_registration_option_selections "
+                        f"({columns}) VALUES ({values})"
+                    ),
+                    {
+                        "id": selection_id,
+                        "registration_id": registration_id,
+                        "topology": topology,
+                    },
+                )
+        finally:
+            await scratch_engine.dispose()
+        return selection_id
+
+    async def test_the_downgrade_succeeds_while_no_evidence_exists(self) -> None:
+        await self._ensure_head()
+        await self._clear_scratch_selections()
+        self.assertEqual(await self._scratch_evidence_rows(), 0)
+
+        result = self._run_alembic("downgrade", "-1")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(await self._scratch_revision(), self._PARENT_REVISION)
+        self.assertEqual(await self._scratch_topology_column_count(), 0)
+        result = self._run_alembic("upgrade", "head")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(await self._scratch_revision(), self._TOPOLOGY_REVISION)
+        self.assertEqual(await self._scratch_topology_column_count(), 1)
+
+    async def test_the_downgrade_is_refused_while_evidence_exists(self) -> None:
+        await self._ensure_head()
+        await self._clear_scratch_selections()
+        registration_id = await self._seed_scratch_registration()
+        unit_id = str(uuid4())
+        topology = [{"capacity_unit_id": unit_id, "seats_per_quantity": 1}]
+        selection_id = await self._seed_scratch_selection(
+            registration_id,
+            topology=json.dumps(topology),
+        )
+        self.assertEqual(await self._scratch_evidence_rows(), 1)
+
+        result = self._run_alembic("downgrade", "-1")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "the capacity hold topology evidence is not empty",
+            result.stderr,
+        )
+        # The refused downgrade preserves the revision, the column, the
+        # constraints and the evidence of the registrations.
+        self.assertEqual(await self._scratch_revision(), self._TOPOLOGY_REVISION)
+        self.assertEqual(await self._scratch_topology_column_count(), 1)
+        self.assertEqual(await self._scratch_topology_constraint_count(), 1)
+        self.assertEqual(await self._scratch_evidence_rows(), 1)
+        self.assertEqual(
+            await self._scratch_stored_topology(selection_id),
+            topology,
+        )
+
+    async def test_the_rows_of_the_previous_revision_stay_null(self) -> None:
+        await self._ensure_head()
+        await self._clear_scratch_selections()
+        result = self._run_alembic("downgrade", self._PARENT_REVISION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        registration_id = await self._seed_scratch_registration()
+        selection_id = await self._seed_scratch_selection(
+            registration_id,
+            with_topology_column=False,
+        )
+
+        result = self._run_alembic("upgrade", "head")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(await self._scratch_revision(), self._TOPOLOGY_REVISION)
+        # A registration that was written before the revision keeps an
+        # unknown topology, so it never proves a hold.
+        self.assertIsNone(await self._scratch_stored_topology(selection_id))
+        self.assertEqual(await self._scratch_evidence_rows(), 0)
