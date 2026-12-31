@@ -1270,13 +1270,15 @@ class RegistrationScopeError(RuntimeError):
 
 @dataclass(frozen=True)
 class RegistrationScope:
-    """The locked event, occurrence and registration of one registration.
+    """The locked event, participant, occurrence and registration.
 
-    The scope carries the canonical lock order of the registration writer:
-    the event, then the occurrence, then the registration.
+    The scope carries the canonical lock order of the registration writers:
+    the event, then the participant, then the occurrence, then the
+    registration.
     """
 
     event: Event
+    participant: AppUser
     occurrence: EventOccurrence | None
     registration: EventRegistration
 
@@ -1285,11 +1287,23 @@ class RegistrationScope:
 class RegistrationCapacityReservationEvidence:
     """The durable evidence of one capacity reservation row."""
 
+    event_id: UUID
+    occurrence_id: UUID | None
     capacity_unit_id: UUID
     option_id: UUID | None
     quantity: int
     seats_per_quantity: int
     seats_count: int
+
+
+@dataclass(frozen=True)
+class RegistrationCapacityMappingEvidence:
+    """The durable evidence of one capacity mapping of an option."""
+
+    capacity_unit_id: UUID
+    seats_per_quantity: int
+    event_id: UUID
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -1322,13 +1336,20 @@ async def lock_registration_scope(
     *,
     registration_id: UUID,
 ) -> RegistrationScope:
-    """Lock the event, the occurrence and the registration of one scope.
+    """Lock the event, the participant, the occurrence and the registration.
 
-    The lock order is the canonical one of the registration writer: the
-    event, then the occurrence, then the registration. The registration is
-    read without a lock first to discover the event and the occurrence of
-    the scope, and every row is re-read under its own lock, so the
-    authoritative values are the validated ones.
+    The lock order is the canonical order of the registration writers: the
+    event, then the participant, then the occurrence, then the
+    registration. The participant is locked before the registration,
+    because the privacy erasure locks the participant before the
+    registrations of that participant, so the two flows serialize instead
+    of contradicting each other.
+
+    The registration is read without a lock first to discover the scope of
+    the registration, and every row is re-read under its own lock, so the
+    authoritative values are the validated ones. The scope is revalidated
+    after the registration is locked: a registration whose scope changed
+    while it was locked is never confirmed.
     """
     discovered = await session.scalar(
         select(EventRegistration).where(EventRegistration.id == registration_id),
@@ -1344,6 +1365,17 @@ async def lock_registration_scope(
     )
     if event is None:
         raise RegistrationScopeError("the event of the registration does not exist")
+
+    participant = await session.scalar(
+        select(AppUser)
+        .where(AppUser.id == discovered.user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True),
+    )
+    if participant is None:
+        raise RegistrationScopeError(
+            "the participant of the registration does not exist"
+        )
 
     occurrence: EventOccurrence | None = None
     if discovered.occurrence_id is not None:
@@ -1370,8 +1402,19 @@ async def lock_registration_scope(
     if registration is None:
         raise RegistrationScopeError("the registration does not exist")
 
+    if (
+        registration.event_id != event.id
+        or registration.user_id != participant.id
+        or registration.occurrence_id
+        != (occurrence.id if occurrence is not None else None)
+    ):
+        raise RegistrationScopeError(
+            "the scope of the registration changed while it was locked"
+        )
+
     return RegistrationScope(
         event=event,
+        participant=participant,
         occurrence=occurrence,
         registration=registration,
     )
@@ -1401,6 +1444,8 @@ async def load_registration_capacity_evidence(
     return RegistrationCapacityEvidence(
         reservations=tuple(
             RegistrationCapacityReservationEvidence(
+                event_id=row.event_id,
+                occurrence_id=row.occurrence_id,
                 capacity_unit_id=row.capacity_unit_id,
                 option_id=row.option_id,
                 quantity=row.quantity,
@@ -1411,6 +1456,52 @@ async def load_registration_capacity_evidence(
         ),
         seats_count=registration.seats_count,
     )
+
+
+async def load_option_capacity_mappings(
+    session: AsyncSession,
+    *,
+    option_ids: Sequence[UUID],
+    not_later_than: datetime,
+) -> dict[UUID, tuple[RegistrationCapacityMappingEvidence, ...]]:
+    """Load the capacity mappings that existed when a registration was created.
+
+    A mapping is only a part of the expected hold of a registration when
+    it existed before that registration was created. A mapping that was
+    added afterwards cannot be a part of the hold of that registration.
+
+    The durable schema does not keep the capacity topology of a
+    registration, so the mappings of an option are the only evidence of the
+    units that the option reserved. A mapping that was removed after the
+    registration was created is therefore not proof of anything either: the
+    absence of a mapping never proves that a hold was a legacy hold.
+    """
+    if not option_ids:
+        return {}
+    rows = list(
+        await session.scalars(
+            select(EventParticipationOptionCapacityUnit)
+            .where(
+                EventParticipationOptionCapacityUnit.option_id.in_(option_ids),
+                EventParticipationOptionCapacityUnit.created_at <= not_later_than,
+            )
+            .order_by(
+                EventParticipationOptionCapacityUnit.option_id,
+                EventParticipationOptionCapacityUnit.capacity_unit_id,
+            ),
+        ),
+    )
+    grouped: dict[UUID, list[RegistrationCapacityMappingEvidence]] = defaultdict(list)
+    for row in rows:
+        grouped[row.option_id].append(
+            RegistrationCapacityMappingEvidence(
+                capacity_unit_id=row.capacity_unit_id,
+                seats_per_quantity=row.seats_per_quantity,
+                event_id=row.event_id,
+                created_at=row.created_at,
+            )
+        )
+    return {option_id: tuple(items) for option_id, items in grouped.items()}
 
 
 async def load_registration_selection_evidence(

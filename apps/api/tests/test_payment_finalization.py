@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -47,22 +48,29 @@ from app.db.models.payments import (
     PaymentRefundOperation,
 )
 from app.db.session import AsyncSessionLocal, engine
+from app.schemas.registrations import RegisterEventRequest
 from app.services import payment_finalization as finalization_module
+from app.services.payment_checkout import PaymentCheckoutService
 from app.services.payment_finalization import (
     DISPOSITION_ALREADY_FINALIZED,
     DISPOSITION_CONFLICT,
     DISPOSITION_FINALIZED,
     DISPOSITION_REJECTED,
+    DISPOSITION_REQUIRES_RECONCILIATION,
     DISPOSITION_UNSAFE,
     REASON_AMOUNT_MISMATCH,
     REASON_CONFLICTING_OPERATION,
     REASON_DUPLICATE,
     REASON_FOREIGN_SCOPE,
     REASON_HOLD_INCONSISTENT,
+    REASON_HOLD_UNPROVABLE,
     REASON_IDENTITY_CONFLICT,
     REASON_LEGACY_PAYMENT_STATE,
     REASON_PAYMENT_MISSING,
     REASON_PERSISTENCE_FAILED,
+    REASON_REGISTRATION_NOT_PENDING,
+    REASON_REGISTRATION_SCOPE,
+    REASON_REGISTRATION_WINDOW,
     REASON_UNSAFE_REGISTRATION,
     REASON_UNSUBMITTED_OPERATION,
     REASON_UNSUPPORTED_STATE,
@@ -74,6 +82,8 @@ from app.services.payment_finalization import (
 )
 from app.services.yookassa import (
     YOOKASSA_PROVIDER_NAME,
+    YooKassaPayment,
+    YooKassaPaymentStatus,
     operation_id_for_idempotency_key,
 )
 
@@ -255,6 +265,231 @@ class _DoctoredAttemptFactory:
         return _DoctoredAttemptSession(self._factory(), attempt=self._attempt)
 
 
+class _DoctoredScopeSession:
+    """A session whose locked scope does not match the registration.
+
+    Two failure modes are covered: the occurrence of the registration
+    cannot be locked any more, and the locked registration belongs to
+    another scope than the locked one.
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        registration: EventRegistration | None = None,
+        hide_occurrence: bool = False,
+    ) -> None:
+        self._inner = inner
+        self._registration = registration
+        self._hide_occurrence = hide_occurrence
+        self.registration_reads = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def __aenter__(self) -> "_DoctoredScopeSession":
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *args: Any) -> Any:
+        return await self._inner.__aexit__(*args)
+
+    def begin(self) -> Any:
+        return self._inner.begin()
+
+    async def scalar(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        entity = None
+        descriptions = getattr(statement, "column_descriptions", None)
+        if descriptions:
+            entity = descriptions[0].get("entity")
+        if entity is EventOccurrence and self._hide_occurrence:
+            return None
+        if entity is EventRegistration:
+            self.registration_reads += 1
+            if self.registration_reads >= 2 and self._registration is not None:
+                return self._registration
+        return await self._inner.scalar(statement, *args, **kwargs)
+
+
+class _DoctoredScopeFactory:
+    """A session factory whose locked scope does not match."""
+
+    def __init__(
+        self,
+        factory: Any,
+        *,
+        registration: EventRegistration | None = None,
+        hide_occurrence: bool = False,
+    ) -> None:
+        self._factory = factory
+        self._registration = registration
+        self._hide_occurrence = hide_occurrence
+
+    def __call__(self) -> _DoctoredScopeSession:
+        return _DoctoredScopeSession(
+            self._factory(),
+            registration=self._registration,
+            hide_occurrence=self._hide_occurrence,
+        )
+
+
+class _FailingReadSession:
+    """A session whose page read fails.
+
+    The failure carries a statement and a parameter marker, so a
+    sanitized finalization error must retain neither of them.
+    """
+
+    def __init__(self, inner: Any, *, error: BaseException) -> None:
+        self._inner = inner
+        self._error = error
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def __aenter__(self) -> "_FailingReadSession":
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *args: Any) -> Any:
+        return await self._inner.__aexit__(*args)
+
+    def begin(self) -> Any:
+        return self._inner.begin()
+
+    async def scalars(self, *args: Any, **kwargs: Any) -> Any:
+        raise self._error
+
+
+class _FailingReadSessionFactory:
+    """A session factory whose page read fails."""
+
+    def __init__(self, factory: Any, *, error: BaseException) -> None:
+        self._factory = factory
+        self._error = error
+
+    def __call__(self) -> _FailingReadSession:
+        return _FailingReadSession(self._factory(), error=self._error)
+
+
+class _Pause:
+    """A pause that a test controls."""
+
+    def __init__(self) -> None:
+        self.locked = asyncio.Event()
+        self.resume = asyncio.Event()
+
+
+class _PausingSession:
+    """A session that pauses after the participant lock.
+
+    The pause keeps the transaction of the finalization open, so a
+    concurrent flow can run against the same participant while the
+    participant lock is held.
+    """
+
+    def __init__(self, inner: Any, pause: _Pause) -> None:
+        self._inner = inner
+        self._pause = pause
+        self.paused = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def __aenter__(self) -> "_PausingSession":
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *args: Any) -> Any:
+        return await self._inner.__aexit__(*args)
+
+    def begin(self) -> Any:
+        return self._inner.begin()
+
+    async def scalar(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        result = await self._inner.scalar(statement, *args, **kwargs)
+        entity = None
+        descriptions = getattr(statement, "column_descriptions", None)
+        if descriptions:
+            entity = descriptions[0].get("entity")
+        if entity is AppUser and not self.paused:
+            self.paused = True
+            self._pause.locked.set()
+            await self._pause.resume.wait()
+        return result
+
+
+class _PausingSessionFactory:
+    """A session factory that pauses after the participant lock."""
+
+    def __init__(self, factory: Any, pause: _Pause) -> None:
+        self._factory = factory
+        self._pause = pause
+
+    def __call__(self) -> _PausingSession:
+        return _PausingSession(self._factory(), self._pause)
+
+
+class _StubProvider:
+    """A provider double of the canonical checkout.
+
+    The double implements the non-secret identity contract of the real
+    adapter and records every request, so the canonical checkout runs
+    without a provider endpoint.
+    """
+
+    def __init__(
+        self,
+        *,
+        status: YooKassaPaymentStatus = YooKassaPaymentStatus.SUCCEEDED,
+        provider_name: str = YOOKASSA_PROVIDER_NAME,
+        merchant_identity: str = _MERCHANT_ID,
+        expected_test_mode: bool = True,
+    ) -> None:
+        self._status = status
+        self._provider_name = provider_name
+        self._merchant_identity = merchant_identity
+        self._expected_test_mode = expected_test_mode
+        self.calls: list[dict[str, Any]] = []
+
+    @property
+    def provider_name(self) -> str:
+        return self._provider_name
+
+    @property
+    def merchant_identity(self) -> str:
+        return self._merchant_identity
+
+    @property
+    def expected_test_mode(self) -> bool:
+        return self._expected_test_mode
+
+    async def create_payment(
+        self,
+        *,
+        amount_kopecks: int,
+        idempotency_key: str,
+        return_url: str,
+    ) -> YooKassaPayment:
+        self.calls.append(
+            {
+                "amount_kopecks": amount_kopecks,
+                "idempotency_key": idempotency_key,
+                "return_url": return_url,
+            }
+        )
+        return YooKassaPayment(
+            payment_id=f"pay-{uuid4().hex[:16]}",
+            status=self._status,
+            amount_kopecks=amount_kopecks,
+            currency=LEDGER_CURRENCY,
+            operation_id=operation_id_for_idempotency_key(idempotency_key),
+            confirmation_url="https://payments.example.invalid/confirm",
+            test_mode=True,
+        )
+
+
 def _exception_chain(error: BaseException) -> list[BaseException]:
     """Return the exception chain of an error through cause and context."""
     chain: list[BaseException] = []
@@ -277,6 +512,10 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         self.option_id = uuid4()
         self.registration_id = uuid4()
         self.extra_registration_ids: list[UUID] = []
+        self.extra_user_ids: list[UUID] = []
+        self.extra_event_ids: list[UUID] = []
+        self.extra_unit_ids: list[UUID] = []
+        self.extra_option_ids: list[UUID] = []
         self.now = datetime.now(UTC).replace(microsecond=0)
         self.clock = _FakeClock(self.now)
 
@@ -369,6 +608,7 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                         status="pending",
                         payment_status="pending",
                         seats_count=1,
+                        registered_at=self.now - timedelta(days=1),
                     ),
                 )
                 await session.flush()
@@ -417,15 +657,16 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await session.execute(
                         delete(EventRegistrationOptionSelection).where(
-                            EventRegistrationOptionSelection.registration_id
-                            == self.registration_id
+                            EventRegistrationOptionSelection.registration_id.in_(
+                                select(EventRegistration.id).where(
+                                    EventRegistration.event_id == self.event_id
+                                )
+                            )
                         ),
                     )
                     await session.execute(
                         delete(EventRegistration).where(
-                            EventRegistration.id.in_(
-                                [self.registration_id, *self.extra_registration_ids],
-                            )
+                            EventRegistration.event_id == self.event_id
                         ),
                     )
                     await session.execute(
@@ -436,7 +677,17 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await session.execute(
                         delete(EventParticipationOption).where(
+                            EventParticipationOption.id.in_(self.extra_option_ids)
+                        ),
+                    )
+                    await session.execute(
+                        delete(EventParticipationOption).where(
                             EventParticipationOption.event_id == self.event_id
+                        ),
+                    )
+                    await session.execute(
+                        delete(EventCapacityUnit).where(
+                            EventCapacityUnit.id.in_(self.extra_unit_ids)
                         ),
                     )
                     await session.execute(
@@ -450,10 +701,14 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                         ),
                     )
                     await session.execute(
-                        delete(Event).where(Event.id == self.event_id),
+                        delete(Event).where(
+                            Event.id.in_([self.event_id, *self.extra_event_ids])
+                        ),
                     )
                     await session.execute(
-                        delete(AppUser).where(AppUser.id == self.user_id),
+                        delete(AppUser).where(
+                            AppUser.id.in_([self.user_id, *self.extra_user_ids]),
+                        ),
                     )
                     await session.execute(
                         delete(Community).where(Community.id == self.community_id),
@@ -492,6 +747,7 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         seats_count: int = 1,
         with_selection: bool = True,
         with_reservation: bool = True,
+        extra_reservations: Sequence[tuple[UUID, int, int]] = (),
     ) -> UUID:
         registration_id = uuid4()
         self.extra_registration_ids.append(registration_id)
@@ -507,6 +763,7 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                         status=status,
                         payment_status=payment_status,
                         seats_count=seats_count,
+                        registered_at=self.now - timedelta(days=1),
                     ),
                 )
                 await session.flush()
@@ -540,6 +797,22 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                             quantity=1,
                             seats_per_quantity=1,
                             seats_count=1,
+                        ),
+                    )
+                for unit_id, quantity, seats_per_quantity in extra_reservations:
+                    session.add(
+                        EventRegistrationCapacityReservation(
+                            registration_id=registration_id,
+                            event_id=self.event_id,
+                            occurrence_id=self.occurrence_id,
+                            capacity_unit_id=unit_id,
+                            option_id=self.option_id,
+                            capacity_unit_key_snapshot="seats",
+                            capacity_unit_title_snapshot="Seats",
+                            option_title_snapshot="Participation",
+                            quantity=quantity,
+                            seats_per_quantity=seats_per_quantity,
+                            seats_count=quantity * seats_per_quantity,
                         ),
                     )
         return registration_id
@@ -683,12 +956,7 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
-    async def _set_registration(
-        self,
-        *,
-        status: str | None = None,
-        payment_status: str | None = None,
-    ) -> None:
+    async def _set_registration(self, **values: Any) -> None:
         async with AsyncSessionLocal() as session:
             async with session.begin():
                 registration = await session.get(
@@ -696,10 +964,8 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                     self.registration_id,
                 )
                 assert registration is not None
-                if status is not None:
-                    registration.status = status
-                if payment_status is not None:
-                    registration.payment_status = payment_status
+                for name, value in values.items():
+                    setattr(registration, name, value)
 
     async def _set_event(self, **values: Any) -> None:
         async with AsyncSessionLocal() as session:
@@ -787,6 +1053,224 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
                         first_submitted_at=None,
                         idempotency_deadline_at=None,
                     ),
+                )
+
+    async def _user(self, user_id: UUID | None = None) -> AppUser:
+        async with AsyncSessionLocal() as session:
+            user = await session.scalar(
+                select(AppUser).where(AppUser.id == (user_id or self.user_id))
+            )
+        assert user is not None
+        return user
+
+    async def _add_user(self) -> AppUser:
+        """Add a second active participant to the disposable database."""
+        user_id = uuid4()
+        self.extra_user_ids.append(user_id)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    AppUser(
+                        id=user_id,
+                        email=f"finalize-{user_id.hex}@example.invalid",
+                        password_hash="test-hash",
+                        account_origin="password_signup",
+                        claim_state="claimed",
+                        claimed_at=self.now,
+                        status="active",
+                    ),
+                )
+        return await self._user(user_id)
+
+    async def _add_capacity_unit(self, key: str, title: str) -> UUID:
+        """Add a second capacity unit to the event of the test."""
+        unit_id = uuid4()
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventCapacityUnit(
+                        id=unit_id,
+                        event_id=self.event_id,
+                        key=key,
+                        title=title,
+                    ),
+                )
+        return unit_id
+
+    async def _add_foreign_event(self) -> UUID:
+        """Add another event to the community of the test."""
+        event_id = uuid4()
+        self.extra_event_ids.append(event_id)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    Event(
+                        id=event_id,
+                        community_id=self.community_id,
+                        title="Foreign finalization event",
+                        starts_at=self.now + timedelta(days=1),
+                        category="community",
+                        registration_mode="internal_paid",
+                        status="published",
+                    ),
+                )
+        return event_id
+
+    async def _add_foreign_capacity_unit(self, event_id: UUID) -> UUID:
+        """Add a capacity unit to another event."""
+        unit_id = uuid4()
+        self.extra_unit_ids.append(unit_id)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventCapacityUnit(
+                        id=unit_id,
+                        event_id=event_id,
+                        key="foreign",
+                        title="Foreign seats",
+                    ),
+                )
+        return unit_id
+
+    async def _add_foreign_option(self, event_id: UUID) -> UUID:
+        """Add a participation option to another event."""
+        option_id = uuid4()
+        self.extra_option_ids.append(option_id)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventParticipationOption(
+                        id=option_id,
+                        event_id=event_id,
+                        title="Foreign participation",
+                        price_amount=_PRICE_RUBLES,
+                        price_currency=LEDGER_CURRENCY,
+                        counts_toward_capacity=True,
+                    ),
+                )
+        return option_id
+
+    async def _add_second_occurrence(self) -> UUID:
+        """Add another occurrence to the event of the test."""
+        occurrence_id = uuid4()
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventOccurrence(
+                        id=occurrence_id,
+                        event_id=self.event_id,
+                        starts_at=self.now + timedelta(days=2),
+                        ends_at=self.now + timedelta(days=2, hours=3),
+                        status="active",
+                    ),
+                )
+        return occurrence_id
+
+    async def _update_selection(self, **values: Any) -> None:
+        """Change the persisted capacity selection of the registration."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    update(EventRegistrationOptionSelection)
+                    .where(
+                        EventRegistrationOptionSelection.registration_id
+                        == self.registration_id
+                    )
+                    .values(**values)
+                )
+
+    async def _add_mapping(
+        self,
+        *,
+        capacity_unit_id: UUID,
+        option_id: UUID | None = None,
+        event_id: UUID | None = None,
+        seats_per_quantity: int = 1,
+        created_at: datetime | None = None,
+    ) -> None:
+        """Add a capacity mapping of an option in its own transaction."""
+        values: dict[str, Any] = {
+            "event_id": event_id or self.event_id,
+            "option_id": option_id or self.option_id,
+            "capacity_unit_id": capacity_unit_id,
+            "seats_per_quantity": seats_per_quantity,
+        }
+        if created_at is not None:
+            values["created_at"] = created_at
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(EventParticipationOptionCapacityUnit(**values))
+
+    async def _delete_mapping(
+        self,
+        *,
+        capacity_unit_id: UUID,
+        option_id: UUID | None = None,
+    ) -> None:
+        """Remove a capacity mapping of an option."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(EventParticipationOptionCapacityUnit).where(
+                        EventParticipationOptionCapacityUnit.option_id
+                        == (option_id or self.option_id),
+                        EventParticipationOptionCapacityUnit.capacity_unit_id
+                        == capacity_unit_id,
+                    )
+                )
+
+    async def _set_mapping_seats(
+        self,
+        *,
+        capacity_unit_id: UUID,
+        seats_per_quantity: int,
+        option_id: UUID | None = None,
+    ) -> None:
+        """Change the seats per quantity of a capacity mapping."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    update(EventParticipationOptionCapacityUnit)
+                    .where(
+                        EventParticipationOptionCapacityUnit.option_id
+                        == (option_id or self.option_id),
+                        EventParticipationOptionCapacityUnit.capacity_unit_id
+                        == capacity_unit_id,
+                    )
+                    .values(seats_per_quantity=seats_per_quantity)
+                )
+
+    async def _update_reservation(
+        self,
+        *,
+        registration_id: UUID | None = None,
+        **values: Any,
+    ) -> None:
+        """Change one stored capacity reservation."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                statement = update(EventRegistrationCapacityReservation).where(
+                    EventRegistrationCapacityReservation.registration_id
+                    == (registration_id or self.registration_id)
+                )
+                await session.execute(statement.values(**values))
+
+    async def _delete_reservation_unit(
+        self,
+        *,
+        registration_id: UUID,
+        capacity_unit_id: UUID,
+    ) -> None:
+        """Delete one stored capacity reservation of a registration."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(EventRegistrationCapacityReservation).where(
+                        EventRegistrationCapacityReservation.registration_id
+                        == registration_id,
+                        EventRegistrationCapacityReservation.capacity_unit_id
+                        == capacity_unit_id,
+                    )
                 )
 
     # ------------------------------------------------------------------
@@ -1058,7 +1542,7 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         attempt = await self._insert_attempt()
         with self.assertRaises(FinalizationStateError) as caught:
             await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_UNSAFE_REGISTRATION)
+        self.assertEqual(caught.exception.reason, REASON_REGISTRATION_NOT_PENDING)
         registration = await self._registration()
         self.assertEqual(registration.status, "cancelled")
         self.assertEqual(registration.payment_status, "pending")
@@ -1068,7 +1552,7 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         attempt = await self._insert_attempt()
         with self.assertRaises(FinalizationStateError) as caught:
             await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_UNSAFE_REGISTRATION)
+        self.assertEqual(caught.exception.reason, REASON_REGISTRATION_NOT_PENDING)
 
     async def test_a_legacy_gatewayless_payment_is_never_overwritten(self) -> None:
         await self._set_registration(payment_status="paid")
@@ -1085,7 +1569,7 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         attempt = await self._insert_attempt()
         with self.assertRaises(FinalizationStateError) as caught:
             await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_UNSAFE_REGISTRATION)
+        self.assertEqual(caught.exception.reason, REASON_REGISTRATION_NOT_PENDING)
         registration = await self._registration()
         self.assertEqual(registration.payment_status, "not_required")
 
@@ -1094,7 +1578,7 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         attempt = await self._insert_attempt()
         with self.assertRaises(FinalizationStateError) as caught:
             await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(caught.exception.reason, REASON_UNSAFE_REGISTRATION)
+        self.assertEqual(caught.exception.reason, REASON_REGISTRATION_NOT_PENDING)
         registration = await self._registration()
         self.assertEqual(registration.status, "confirmed")
         self.assertEqual(registration.payment_status, "pending")
@@ -1207,15 +1691,16 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
             await self._service().finalize_registration(attempt_id=attempt.id)
         self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
 
-    async def test_a_legacy_registration_without_a_reservation_is_finalized(
-        self,
-    ) -> None:
+    async def test_a_deleted_mapped_reservation_is_refused(self) -> None:
+        """A mapped reservation that is gone is never a legacy hold."""
         await self._delete_reservation()
         attempt = await self._insert_attempt()
-        outcome = await self._service().finalize_registration(attempt_id=attempt.id)
-        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
         registration = await self._registration()
-        self.assertEqual(registration.status, "confirmed")
+        self.assertEqual(registration.status, "pending")
+        self.assertEqual(registration.payment_status, "pending")
 
     async def test_a_registration_without_a_capacity_selection_is_refused(
         self,
@@ -1460,3 +1945,632 @@ class PaymentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         service = self._service()
         self.assertFalse(hasattr(service, "_provider"))
         self.assertFalse(hasattr(service, "provider"))
+
+    # ------------------------------------------------------------------
+    # 11. The proof of the capacity hold
+    # ------------------------------------------------------------------
+
+    async def test_a_multi_unit_hold_is_finalized(self) -> None:
+        """An option that is mapped to two capacity units keeps both."""
+        unit_id = await self._add_capacity_unit("vip", "VIP")
+        await self._add_mapping(capacity_unit_id=unit_id)
+        registration_id = await self._new_registration(
+            extra_reservations=[(unit_id, 1, 1)]
+        )
+        attempt = await self._insert_attempt(registration_id=registration_id)
+        outcome = await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        registration = await self._registration(registration_id)
+        self.assertEqual(registration.status, "confirmed")
+        self.assertEqual(registration.payment_status, "succeeded")
+
+    async def test_a_partially_deleted_multi_unit_hold_is_refused(self) -> None:
+        """A hold that lost one of its capacity units is never finalized."""
+        unit_id = await self._add_capacity_unit("vip", "VIP")
+        await self._add_mapping(capacity_unit_id=unit_id)
+        registration_id = await self._new_registration(
+            extra_reservations=[(unit_id, 1, 1)]
+        )
+        await self._delete_reservation_unit(
+            registration_id=registration_id,
+            capacity_unit_id=unit_id,
+        )
+        attempt = await self._insert_attempt(registration_id=registration_id)
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+        registration = await self._registration(registration_id)
+        self.assertEqual(registration.status, "pending")
+        self.assertEqual(registration.payment_status, "pending")
+
+    async def test_a_removed_capacity_mapping_is_refused(self) -> None:
+        """A capacity selection without a provable mapping is never finalized."""
+        await self._delete_mapping(capacity_unit_id=self.capacity_unit_id)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_UNPROVABLE)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "pending")
+
+    async def test_a_removed_mapping_leaves_an_unexpected_reservation(self) -> None:
+        """A reservation of an unmapped unit is never a legacy hold."""
+        unit_id = await self._add_capacity_unit("vip", "VIP")
+        await self._add_mapping(capacity_unit_id=unit_id)
+        registration_id = await self._new_registration(
+            extra_reservations=[(unit_id, 1, 1)]
+        )
+        await self._delete_mapping(capacity_unit_id=self.capacity_unit_id)
+        attempt = await self._insert_attempt(registration_id=registration_id)
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+
+    async def test_a_changed_capacity_mapping_is_refused(self) -> None:
+        """A mapping that no longer reproduces the reservation is refused."""
+        await self._set_mapping_seats(
+            capacity_unit_id=self.capacity_unit_id,
+            seats_per_quantity=2,
+        )
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "pending")
+
+    async def test_a_mapping_added_after_the_checkout_is_ignored(self) -> None:
+        """A mapping that did not exist at the checkout proves nothing."""
+        unit_id = await self._add_capacity_unit("vip", "VIP")
+        await self._add_mapping(capacity_unit_id=unit_id)
+        attempt = await self._insert_attempt()
+        outcome = await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+
+    async def test_a_genuine_legacy_hold_cannot_be_proven(self) -> None:
+        """The durable schema cannot prove a legacy hold, so it is refused.
+
+        A legacy hold is an option that was never mapped to a capacity
+        unit. The schema keeps no snapshot of the capacity topology of a
+        registration, so a released hold and a legacy hold are
+        indistinguishable. The hold is therefore refused instead of being
+        guessed.
+        """
+        await self._delete_reservation()
+        await self._delete_mapping(capacity_unit_id=self.capacity_unit_id)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_UNPROVABLE)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "pending")
+
+    async def test_a_reservation_of_another_event_is_refused(self) -> None:
+        """A reservation of another event never covers this registration."""
+        event_id = await self._add_foreign_event()
+        await self._update_reservation(event_id=event_id)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+
+    async def test_a_reservation_of_another_occurrence_is_refused(self) -> None:
+        """A reservation of another occurrence never covers this one."""
+        occurrence_id = await self._add_second_occurrence()
+        await self._update_reservation(occurrence_id=occurrence_id)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+
+    async def test_a_reservation_of_a_foreign_capacity_unit_is_refused(self) -> None:
+        """A capacity unit of another event never covers this registration."""
+        event_id = await self._add_foreign_event()
+        unit_id = await self._add_foreign_capacity_unit(event_id)
+        await self._update_reservation(capacity_unit_id=unit_id)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+
+    async def test_a_mapping_of_another_event_is_refused(self) -> None:
+        """A capacity mapping of another event never proves a hold."""
+        event_id = await self._add_foreign_event()
+        unit_id = await self._add_foreign_capacity_unit(event_id)
+        option_id = await self._add_foreign_option(event_id)
+        await self._add_mapping(
+            capacity_unit_id=unit_id,
+            option_id=option_id,
+            event_id=event_id,
+            created_at=self.now - timedelta(days=2),
+        )
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    update(EventRegistrationOptionSelection)
+                    .where(
+                        EventRegistrationOptionSelection.registration_id
+                        == self.registration_id
+                    )
+                    .values(option_id=option_id)
+                )
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+
+    async def test_a_reservation_without_a_persisted_selection_is_refused(
+        self,
+    ) -> None:
+        """A reservation of an option that was never selected is refused."""
+        option_id = await self._add_foreign_option(self.event_id)
+        await self._update_reservation(option_id=option_id)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+
+    async def test_a_reservation_with_wrong_seats_is_refused(self) -> None:
+        """The seats of a reservation have to match its own quantity."""
+        await self._update_reservation(seats_count=2)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+
+    async def test_a_duplicated_reservation_is_refused(self) -> None:
+        """A capacity unit that is reserved twice is never finalized."""
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    EventRegistrationCapacityReservation(
+                        registration_id=self.registration_id,
+                        event_id=self.event_id,
+                        occurrence_id=self.occurrence_id,
+                        capacity_unit_id=self.capacity_unit_id,
+                        option_id=self.option_id,
+                        capacity_unit_key_snapshot="seats",
+                        capacity_unit_title_snapshot="Seats",
+                        option_title_snapshot="Participation",
+                        quantity=1,
+                        seats_per_quantity=1,
+                        seats_count=1,
+                    ),
+                )
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+
+    async def test_a_donation_selection_cannot_hold_a_seat(self) -> None:
+        """A donation never establishes a capacity hold."""
+        await self._update_selection(is_donation=True, seats_count=0)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_UNPROVABLE)
+
+    async def test_a_non_capacity_selection_cannot_hold_a_seat(self) -> None:
+        """A selection that does not count toward the capacity holds no seat."""
+        await self._update_selection(counts_toward_capacity=False, seats_count=0)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_UNPROVABLE)
+
+    async def test_a_selection_with_a_wrong_seat_count_is_refused(self) -> None:
+        """The seat count of a selection has to be the canonical one."""
+        await self._update_selection(seats_count=2)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_HOLD_INCONSISTENT)
+
+    # ------------------------------------------------------------------
+    # 12. The already finalized registration
+    # ------------------------------------------------------------------
+
+    async def test_an_arbitrary_confirmed_registration_is_not_finalized(
+        self,
+    ) -> None:
+        """A confirmed registration is not a previous finalization."""
+        await self._set_registration(
+            status="confirmed",
+            payment_status="succeeded",
+            confirmed_at=self.now,
+            updated_at=self.now,
+        )
+        attempt = await self._insert_attempt(amount_kopecks=_AMOUNT_KOPECKS - 1)
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_AMOUNT_MISMATCH)
+
+    async def test_a_confirmed_registration_without_a_timestamp_is_refused(
+        self,
+    ) -> None:
+        """A confirmation without a timestamp is never a valid result."""
+        await self._set_registration(
+            status="confirmed",
+            payment_status="succeeded",
+            confirmed_at=None,
+            updated_at=self.now,
+        )
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_UNSAFE_REGISTRATION)
+
+    async def test_a_confirmation_that_predates_the_registration_is_refused(
+        self,
+    ) -> None:
+        """A confirmation that predates its registration is refused."""
+        await self._set_registration(
+            status="confirmed",
+            payment_status="succeeded",
+            confirmed_at=self.now - timedelta(days=2),
+            updated_at=self.now,
+        )
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_UNSAFE_REGISTRATION)
+
+    async def test_a_confirmation_after_the_last_update_is_refused(self) -> None:
+        """A confirmation that lies after the last update is refused."""
+        await self._set_registration(
+            status="confirmed",
+            payment_status="succeeded",
+            confirmed_at=self.now,
+            updated_at=self.now - timedelta(hours=1),
+        )
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_UNSAFE_REGISTRATION)
+
+    async def test_a_confirmed_registration_of_another_payment_is_refused(
+        self,
+    ) -> None:
+        """A confirmation of another payment is never a valid result."""
+        await self._set_registration(
+            status="confirmed",
+            payment_status="succeeded",
+            confirmed_at=self.now,
+            updated_at=self.now,
+            payment_id="pay-another-payment",
+        )
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_IDENTITY_CONFLICT)
+
+    async def test_an_already_finalized_registration_survives_a_changed_event(
+        self,
+    ) -> None:
+        """A legitimate finalization stays valid when the event changes."""
+        attempt = await self._insert_attempt()
+        service = self._service()
+        first = await service.finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(first.disposition, DISPOSITION_FINALIZED)
+
+        await self._set_event(status="cancelled")
+        await self._set_occurrence(status="archived")
+        second = await service.finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(second.disposition, DISPOSITION_ALREADY_FINALIZED)
+        self.assertEqual(second.reason, REASON_DUPLICATE)
+        registration = await self._registration()
+        self.assertEqual(registration.confirmed_at, self.now)
+        self.assertEqual(registration.status, "confirmed")
+
+    # ------------------------------------------------------------------
+    # 13. The scope of the registration
+    # ------------------------------------------------------------------
+
+    async def test_a_changed_registration_scope_is_refused(self) -> None:
+        """A registration is never confirmed under a stale scope."""
+        registration = await self._registration()
+        doctored = EventRegistration(
+            id=registration.id,
+            event_id=registration.event_id,
+            occurrence_id=uuid4(),
+            user_id=registration.user_id,
+            status=registration.status,
+            source_channel=registration.source_channel,
+            seats_count=registration.seats_count,
+            guest_names=[],
+            comment=None,
+            registered_at=registration.registered_at,
+            confirmed_at=registration.confirmed_at,
+            cancelled_at=registration.cancelled_at,
+            payment_status=registration.payment_status,
+            payment_id=registration.payment_id,
+            created_at=registration.created_at,
+            updated_at=registration.updated_at,
+        )
+        attempt = await self._insert_attempt()
+        service = self._service(
+            session_factory=_DoctoredScopeFactory(
+                AsyncSessionLocal,
+                registration=doctored,
+            )
+        )
+        with self.assertRaises(FinalizationStateError) as caught:
+            await service.finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_REGISTRATION_SCOPE)
+        stored = await self._registration()
+        self.assertEqual(stored.status, "pending")
+
+    async def test_a_missing_occurrence_is_refused(self) -> None:
+        """A registration whose occurrence cannot be locked is refused."""
+        attempt = await self._insert_attempt()
+        service = self._service(
+            session_factory=_DoctoredScopeFactory(
+                AsyncSessionLocal,
+                hide_occurrence=True,
+            )
+        )
+        with self.assertRaises(FinalizationStateError) as caught:
+            await service.finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_REGISTRATION_SCOPE)
+        stored = await self._registration()
+        self.assertEqual(stored.status, "pending")
+
+    # ------------------------------------------------------------------
+    # 14. The recovery of the exceptional payments
+    # ------------------------------------------------------------------
+
+    async def test_the_recovery_reports_an_exceptional_successful_payment(
+        self,
+    ) -> None:
+        """A successful payment of a canceled registration is reported."""
+        await self._clear_ledger()
+        registration_id = await self._new_registration(status="cancelled")
+        attempt = await self._insert_attempt(registration_id=registration_id)
+        batch = await self._service().finalize_pending_registrations(limit=10)
+        self.assertEqual(batch.processed, 1)
+        outcome = batch.outcomes[0]
+        self.assertEqual(outcome.attempt_id, attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_REQUIRES_RECONCILIATION)
+        self.assertEqual(outcome.reason, REASON_REGISTRATION_NOT_PENDING)
+        self.assertTrue(outcome.requires_operator_reconciliation)
+        registration = await self._registration(registration_id)
+        self.assertEqual(registration.status, "cancelled")
+        stored = await self._attempt(attempt.id)
+        self.assertEqual(stored.state, "succeeded")
+
+    async def test_the_recovery_skips_a_normally_completed_registration(
+        self,
+    ) -> None:
+        """A normally completed registration is never processed again."""
+        await self._clear_ledger()
+        attempt = await self._insert_attempt()
+        outcome = await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        batch = await self._service().finalize_pending_registrations(limit=10)
+        self.assertEqual(batch.processed, 0)
+        self.assertFalse(batch.has_more)
+
+    async def test_a_payment_outside_the_registration_window_is_refused(
+        self,
+    ) -> None:
+        """No late payment policy is approved, so the payment is refused."""
+        await self._set_occurrence(
+            registration_closes_at=self.now - timedelta(hours=1),
+        )
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_REGISTRATION_WINDOW)
+        registration = await self._registration()
+        self.assertEqual(registration.status, "pending")
+        self.assertEqual(registration.payment_status, "pending")
+        stored = await self._attempt(attempt.id)
+        self.assertEqual(stored.state, "succeeded")
+
+    # ------------------------------------------------------------------
+    # 15. The sanitization of the failures
+    # ------------------------------------------------------------------
+
+    async def test_a_recovery_page_failure_is_sanitized(self) -> None:
+        """The failure of the recovery page never leaks the database."""
+        service = self._service(
+            session_factory=_FailingReadSessionFactory(
+                AsyncSessionLocal,
+                error=SQLAlchemyError(
+                    "the local state could not be read: "
+                    "SELECT payment_attempts.id FROM payment_attempts "
+                    f"parameters {{'marker': '{_DB_FAILURE_MARKER}'}}"
+                ),
+            )
+        )
+        with self.assertRaises(FinalizationPersistenceError) as caught:
+            await service.finalize_pending_registrations(limit=10)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertIsNone(caught.exception.__context__)
+        self.assertNotIn(_DB_FAILURE_MARKER, str(caught.exception))
+        self.assertNotIn("payment_attempts", str(caught.exception))
+
+    async def test_a_scope_failure_is_sanitized(self) -> None:
+        """The failure of the scope lock never leaks the database."""
+        attempt = await self._insert_attempt()
+        service = self._service(
+            session_factory=_DoctoredScopeFactory(
+                AsyncSessionLocal,
+                hide_occurrence=True,
+            )
+        )
+        with self.assertRaises(FinalizationStateError) as caught:
+            await service.finalize_registration(attempt_id=attempt.id)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertIsNone(caught.exception.__context__)
+
+    async def test_an_amount_failure_is_sanitized(self) -> None:
+        """The failure of the price snapshot never leaks the database."""
+        await self._update_selection(total_amount=_PRICE_RUBLES + 1)
+        attempt = await self._insert_attempt()
+        with self.assertRaises(FinalizationStateError) as caught:
+            await self._service().finalize_registration(attempt_id=attempt.id)
+        self.assertEqual(caught.exception.reason, REASON_AMOUNT_MISMATCH)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertIsNone(caught.exception.__context__)
+
+    async def test_a_cancelled_finalization_is_not_swallowed(self) -> None:
+        """The cancellation of a finalization is never swallowed."""
+        service = self._service(
+            session_factory=_FailingReadSessionFactory(
+                AsyncSessionLocal,
+                error=asyncio.CancelledError(),
+            )
+        )
+        with self.assertRaises(asyncio.CancelledError):
+            await service.finalize_pending_registrations(limit=10)
+
+    # ------------------------------------------------------------------
+    # 16. The account deletion
+    # ------------------------------------------------------------------
+
+    async def test_an_erasure_that_locks_first_makes_the_finalization_refuse(
+        self,
+    ) -> None:
+        """A finalization waits for the erasure and refuses afterwards."""
+        attempt = await self._insert_attempt()
+        erasure_locked = asyncio.Event()
+        release_erasure = asyncio.Event()
+        order: list[str] = []
+
+        async def erasure() -> None:
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    user = await session.scalar(
+                        select(AppUser)
+                        .where(AppUser.id == self.user_id)
+                        .with_for_update()
+                    )
+                    assert user is not None
+                    user.deletion_requested_at = self.now
+                    user.status = "deletion_pending"
+                    user.updated_at = self.now
+                    await session.flush()
+                    erasure_locked.set()
+                    await release_erasure.wait()
+                    order.append("erasure-committed")
+
+        erasure_task = asyncio.create_task(erasure())
+        await asyncio.wait_for(erasure_locked.wait(), timeout=30)
+
+        finalization_task = asyncio.create_task(
+            self._service().finalize_registration(attempt_id=attempt.id)
+        )
+        await asyncio.sleep(0.25)
+        self.assertFalse(finalization_task.done())
+
+        release_erasure.set()
+        await asyncio.wait_for(erasure_task, timeout=30)
+
+        with self.assertRaises(FinalizationStateError) as caught:
+            await asyncio.wait_for(finalization_task, timeout=60)
+        order.append("finalization-refused")
+        self.assertEqual(caught.exception.reason, REASON_UNSAFE_REGISTRATION)
+        self.assertEqual(order, ["erasure-committed", "finalization-refused"])
+        registration = await self._registration()
+        self.assertEqual(registration.status, "pending")
+        self.assertEqual(registration.payment_status, "pending")
+
+    async def test_a_finalization_that_locks_first_serializes_the_erasure(
+        self,
+    ) -> None:
+        """A finalization and an erasure never deadlock each other."""
+        attempt = await self._insert_attempt()
+        pause = _Pause()
+        erasure_acquired = asyncio.Event()
+
+        service = self._service(
+            session_factory=_PausingSessionFactory(AsyncSessionLocal, pause)
+        )
+
+        async def erasure() -> None:
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    user = await session.scalar(
+                        select(AppUser)
+                        .where(AppUser.id == self.user_id)
+                        .with_for_update()
+                    )
+                    assert user is not None
+                    registrations = list(
+                        await session.scalars(
+                            select(EventRegistration)
+                            .where(EventRegistration.user_id == self.user_id)
+                            .order_by(EventRegistration.id)
+                            .with_for_update(of=EventRegistration)
+                        )
+                    )
+                    erasure_acquired.set()
+                    user.deletion_requested_at = self.now
+                    user.status = "deletion_pending"
+                    user.updated_at = self.now
+                    for registration in registrations:
+                        registration.updated_at = self.now
+                    await session.flush()
+
+        finalization_task = asyncio.create_task(
+            service.finalize_registration(attempt_id=attempt.id)
+        )
+        await asyncio.wait_for(pause.locked.wait(), timeout=30)
+
+        erasure_task = asyncio.create_task(erasure())
+        await asyncio.sleep(0.25)
+        self.assertFalse(erasure_acquired.is_set())
+
+        pause.resume.set()
+        outcome = await asyncio.wait_for(finalization_task, timeout=60)
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        await asyncio.wait_for(erasure_task, timeout=60)
+        self.assertTrue(erasure_acquired.is_set())
+
+        registration = await self._registration()
+        self.assertEqual(registration.status, "confirmed")
+        self.assertEqual(registration.payment_status, "succeeded")
+
+    # ------------------------------------------------------------------
+    # 17. The canonical checkout
+    # ------------------------------------------------------------------
+
+    async def test_the_canonical_checkout_can_be_finalized(self) -> None:
+        """The real checkout creates a hold that the finalization accepts."""
+        provider = _StubProvider(status=YooKassaPaymentStatus.SUCCEEDED)
+        checkout = PaymentCheckoutService(
+            session_factory=AsyncSessionLocal,
+            provider=provider,
+            merchant_id=_MERCHANT_ID,
+            expected_test_mode=True,
+            return_origin="https://payments.example.invalid",
+            clock=self.clock,
+            enabled=True,
+        )
+        user = await self._add_user()
+        payload = RegisterEventRequest(
+            occurrence_id=self.occurrence_id,
+            seats_count=1,
+            option_selections=[
+                {"option_id": self.option_id, "quantity": 1},
+            ],
+        )
+        result = await checkout.start_checkout(
+            user=user,
+            event_id=self.event_id,
+            payload=payload,
+            source_channel="mobile",
+        )
+        self.assertEqual(result.attempt_state, "succeeded")
+        self.assertEqual(len(provider.calls), 1)
+
+        outcome = await self._service().finalize_registration(
+            attempt_id=result.attempt_id
+        )
+        self.assertEqual(outcome.disposition, DISPOSITION_FINALIZED)
+        registration = await self._registration(result.registration_id)
+        self.assertEqual(registration.status, "confirmed")
+        self.assertEqual(registration.payment_status, "succeeded")
+        self.assertIsNone(registration.payment_id)
+        self.assertEqual(await self._reservation_count(result.registration_id), 1)
