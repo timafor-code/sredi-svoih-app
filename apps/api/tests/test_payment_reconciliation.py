@@ -2033,6 +2033,9 @@ class PaymentReconciliationTests(unittest.IsolatedAsyncioTestCase):
             str(uuid4()),
             "urn:uuid:" + str(uuid4()),
             str(uuid4()).upper(),
+            # The length of the value is canonical, so it reaches the
+            # parser of the UUID library and fails inside it.
+            "x" * 36,
         ):
             with self.subTest(value=value[:24]):
                 payload = self._notification()

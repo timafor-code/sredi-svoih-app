@@ -680,9 +680,15 @@ def _parse_operation_hint(body: Mapping[str, object]) -> UUID | None:
         raise NotificationParseError(
             "the notification operation identity is malformed"
         )
+    parsed: UUID | None = None
     try:
         parsed = uuid.UUID(raw)
     except (ValueError, AttributeError, TypeError):
+        # The parse error is not bound to a name, and the sanitized error is
+        # raised outside of this handler, so the original exception is not
+        # retained through the cause or the context of the raised error.
+        parsed = None
+    if parsed is None:
         raise NotificationParseError(
             "the notification operation identity is malformed"
         ) from None
