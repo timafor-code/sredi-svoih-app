@@ -556,6 +556,85 @@ class EventRegistrationTests(unittest.IsolatedAsyncioTestCase):
                     await self._update_selection(selection_id, **values)
                 self.assertIn("immutable", str(context.exception))
 
+    async def test_the_option_of_the_evidence_may_stay_the_same(self) -> None:
+        """The option of a selection that carries evidence stays bound."""
+        registration_id = await self._paid_registration_id()
+        mapped = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1}]
+        selection_id = await self._insert_selection(
+            registration_id,
+            capacity_topology_snapshot=mapped,
+        )
+
+        await self._update_selection(
+            selection_id,
+            option_id=self.option_a_id,
+            title_snapshot="Option A renamed",
+        )
+
+        selection = await self._selection(selection_id)
+        self.assertEqual(selection.option_id, self.option_a_id)
+        self.assertEqual(selection.capacity_topology_snapshot, mapped)
+
+    async def test_the_option_of_the_evidence_may_be_cleared(self) -> None:
+        """The option of a selection that carries evidence may be cleared."""
+        registration_id = await self._paid_registration_id()
+        mapped = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1}]
+        selection_id = await self._insert_selection(
+            registration_id,
+            capacity_topology_snapshot=mapped,
+        )
+
+        await self._update_selection(selection_id, option_id=None)
+
+        selection = await self._selection(selection_id)
+        self.assertIsNone(selection.option_id)
+        self.assertEqual(selection.capacity_topology_snapshot, mapped)
+
+    async def test_the_option_of_the_evidence_cannot_be_rebound(self) -> None:
+        """The evidence of a selection cannot be moved to another option."""
+        registration_id = await self._paid_registration_id()
+        mapped = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1}]
+        selection_id = await self._insert_selection(
+            registration_id,
+            capacity_topology_snapshot=mapped,
+        )
+
+        with self.assertRaises(IntegrityError) as context:
+            await self._update_selection(selection_id, option_id=self.option_b_id)
+        self.assertIn("rebound", str(context.exception))
+
+        selection = await self._selection(selection_id)
+        self.assertEqual(selection.option_id, self.option_a_id)
+
+    async def test_a_cleared_option_of_the_evidence_cannot_be_rebound(
+        self,
+    ) -> None:
+        """A selection whose option is gone cannot be bound to an option."""
+        registration_id = await self._paid_registration_id()
+        mapped = [{"capacity_unit_id": str(uuid4()), "seats_per_quantity": 1}]
+        selection_id = await self._insert_selection(
+            registration_id,
+            option_id=None,
+            capacity_topology_snapshot=mapped,
+        )
+
+        with self.assertRaises(IntegrityError) as context:
+            await self._update_selection(selection_id, option_id=self.option_b_id)
+        self.assertIn("rebound", str(context.exception))
+
+        selection = await self._selection(selection_id)
+        self.assertIsNone(selection.option_id)
+
+    async def test_a_selection_without_evidence_keeps_its_option(self) -> None:
+        """A selection that carries no evidence is not bound to its option."""
+        registration_id = await self._paid_registration_id()
+        selection_id = await self._insert_selection(registration_id)
+
+        await self._update_selection(selection_id, option_id=self.option_b_id)
+
+        selection = await self._selection(selection_id)
+        self.assertEqual(selection.option_id, self.option_b_id)
+
     async def test_the_deletion_of_the_option_keeps_the_evidence(self) -> None:
         """The foreign key of the option clears it, the evidence survives."""
         registration_id = await self._paid_registration_id()

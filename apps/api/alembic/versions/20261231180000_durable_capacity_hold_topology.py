@@ -38,11 +38,16 @@ registration of the selection, its quantity, its seat count and its
 capacity and donation flags decide what the stored topology means, so a
 change of one of them could turn a hold of one registration into a hold
 of another one or into a hold of another size. They are therefore frozen
-for every selection that carries evidence. The option of the selection is
-not frozen, because the foreign key of the option clears it when the
-option is deleted, and the registration of the selection is deleted with
-its registration, so the deletion semantics and the privacy paths of the
-registrations stay exactly the same.
+for every selection that carries evidence.
+
+The option of the selection is bound to the evidence as well. A
+selection that carries evidence may keep its option or may lose it, but
+it can never be bound to another option, because a rebinding would
+present the evidence of one option as the evidence of another one. The
+foreign key of the option clears it when the option is deleted, and the
+registration of the selection is deleted with its registration, so the
+deletion semantics and the privacy paths of the registrations stay
+exactly the same.
 
 The validation of the topology
 -----------------------------
@@ -180,9 +185,10 @@ END;
 $$
 """
 
-#: The guard of the stored evidence. The topology is written once, and the
+#: The guard of the stored evidence. The topology is written once, the
 #: fields that interpret it are frozen for every selection that carries
-#: evidence.
+#: evidence, and the option of such a selection may only stay the same or
+#: be cleared by the foreign key of the deleted option.
 _TOPOLOGY_GUARD = """
 CREATE FUNCTION protect_event_registration_option_selection_topology()
 RETURNS trigger
@@ -191,6 +197,13 @@ AS $$
 BEGIN
   IF NEW.capacity_topology_snapshot IS DISTINCT FROM OLD.capacity_topology_snapshot THEN
     RAISE EXCEPTION 'the capacity hold topology of a registration selection is write-once'
+      USING ERRCODE = '23514';
+  END IF;
+  IF OLD.capacity_topology_snapshot IS NOT NULL
+    AND NEW.option_id IS DISTINCT FROM OLD.option_id
+    AND NEW.option_id IS NOT NULL
+  THEN
+    RAISE EXCEPTION 'the capacity hold evidence cannot be rebound to another option'
       USING ERRCODE = '23514';
   END IF;
   IF OLD.capacity_topology_snapshot IS NOT NULL AND (
